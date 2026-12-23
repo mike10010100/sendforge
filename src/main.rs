@@ -150,6 +150,10 @@ enum Commands {
         /// Route missing paths to index.html for client-side routing
         #[arg(long)]
         spa: bool,
+
+        /// Path to compiled frontend SPA distribution assets to serve alongside repositories
+        #[arg(long = "frontend-dist")]
+        frontend_dist: Option<PathBuf>,
     },
 }
 
@@ -280,6 +284,7 @@ fn main() -> anyhow::Result<()> {
             host,
             cors,
             spa,
+            frontend_dist,
         } => {
             let target_dir = serve_dir.unwrap_or_else(|| PathBuf::from("."));
             let options = ServerOptions {
@@ -287,6 +292,7 @@ fn main() -> anyhow::Result<()> {
                 port,
                 cors,
                 spa,
+                frontend_dist,
             };
             run_server(&target_dir, &options).with_context(|| {
                 format!("Static HTTP server error serving {}", target_dir.display())

@@ -509,3 +509,181 @@ fn test_export_preserves_packfiles_and_extracts_loose_objects(
 
     Ok(())
 }
+
+#[test]
+fn test_export_unifies_zero_js_and_vite_spa_single_repo() -> Result<(), Box<dyn std::error::Error>>
+{
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use sendforge::repo::objects::{compute_object_sha, ObjectType};
+    use std::io::Write;
+
+    let dir = tempdir()?;
+    let repo_path = dir.path().join("unified.git");
+    let export_dir = dir.path().join("exported_unified");
+    let frontend_dist = dir.path().join("vite_dist");
+
+    init_bare_repo(
+        &repo_path,
+        &InitOptions {
+            name: Some("Unified Forge".into()),
+            description: Some("Zero-JS + Vite SPA".into()),
+            default_branch: Some("main".into()),
+            owner: Some("alice".into()),
+            clone_url: Some("https://git.custom.example/unified.git".into()),
+            force: false,
+        },
+    )?;
+
+    let write_obj =
+        |obj_type: ObjectType, content: &[u8]| -> Result<String, Box<dyn std::error::Error>> {
+            let sha = compute_object_sha(obj_type, content);
+            let obj_dir = repo_path.join("objects").join(&sha[..2]);
+            fs::create_dir_all(&obj_dir)?;
+            let mut uncompressed = format!("{obj_type} {}\0", content.len()).into_bytes();
+            uncompressed.extend_from_slice(content);
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&uncompressed)?;
+            fs::write(obj_dir.join(&sha[2..]), encoder.finish()?)?;
+            Ok(sha)
+        };
+
+    let readme_sha = write_obj(ObjectType::Blob, b"# Unified Heading\n\nZero-JS content.\n")?;
+    let mut tree_bytes = Vec::new();
+    tree_bytes.extend_from_slice(b"100644 README.md\0");
+    tree_bytes.extend_from_slice(&hex::decode(&readme_sha)?);
+    let tree_sha = write_obj(ObjectType::Tree, &tree_bytes)?;
+    let commit_sha = write_obj(
+        ObjectType::Commit,
+        format!("tree {tree_sha}\nauthor Alice <a@example.com> 1740000000 +0000\ncommitter Alice <a@example.com> 1740000000 +0000\n\nInitial unified commit\n").as_bytes(),
+    )?;
+    fs::create_dir_all(repo_path.join("refs/heads"))?;
+    fs::write(repo_path.join("refs/heads/main"), format!("{commit_sha}\n"))?;
+    fs::create_dir_all(repo_path.join("refs/pull/1"))?;
+    fs::write(
+        repo_path.join("refs/pull/1/head"),
+        format!("{commit_sha}\n"),
+    )?;
+
+    // Simulated real Vite production dist
+    fs::create_dir_all(frontend_dist.join("assets"))?;
+    fs::write(
+        frontend_dist.join("index.html"),
+        r#"<!DOCTYPE html><html><head>
+  <script type="module" crossorigin src="./assets/index-ABC123.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-DEF456.css">
+</head><body><div id="app"><noscript>bare placeholder</noscript></div></body></html>"#,
+    )?;
+    fs::write(
+        frontend_dist.join("assets/index-ABC123.js"),
+        b"console.log('spa');",
+    )?;
+    fs::write(
+        frontend_dist.join("assets/index-DEF456.css"),
+        b"body{color:#fff}",
+    )?;
+    fs::write(frontend_dist.join("manifest.json"), b"{}")?;
+
+    let options = ExportOptions {
+        frontend_dist: Some(frontend_dist),
+        base_url: None,
+        no_objects: false,
+    };
+    export_static_site(&repo_path, &export_dir, &options)?;
+
+    // Pre-rendered Zero-JS HTML must be preserved AND hydrated with Vite assets
+    let index_html = fs::read_to_string(export_dir.join("index.html"))?;
+    assert!(index_html.contains("Unified Heading"));
+    assert!(index_html.contains("<th>Type</th>"));
+    assert!(index_html.contains("<th>Name</th>"));
+    assert!(!index_html.contains("bare placeholder"));
+    assert!(index_html.contains(r#"<link rel="stylesheet" href="assets/index-DEF456.css">"#));
+    assert!(index_html.contains(r#"<script type="module" src="assets/index-ABC123.js"></script>"#));
+    assert!(index_html.contains(r#"<link rel="manifest" href="manifest.json">"#));
+    assert!(!index_html.contains("/app.js"));
+    assert!(!index_html.contains("/style.css"));
+
+    // Issues page must use repo clone_url instead of hardcoded sendforge.dev
+    let issues_html = fs::read_to_string(export_dir.join("issues.html"))?;
+    assert!(issues_html.contains("https://git.custom.example/unified/issues.html"));
+    assert!(issues_html.contains("https://git.custom.example/og-card.png"));
+    assert!(!issues_html.contains("www.sendforge.dev"));
+    assert!(issues_html.contains(r##"<meta name="sendforge-initial-route" content="#/issues">"##));
+
+    // Nested PR detail page must use ../ prefix and base-url + initial-route metadata
+    let pr_html = fs::read_to_string(export_dir.join("pulls/1.html"))?;
+    assert!(pr_html.contains(r#"<link rel="stylesheet" href="../assets/index-DEF456.css">"#));
+    assert!(pr_html.contains(r#"<script type="module" src="../assets/index-ABC123.js"></script>"#));
+    assert!(pr_html.contains(r#"<meta name="sendforge-base-url" content="..">"#));
+    assert!(pr_html.contains(r##"<meta name="sendforge-initial-route" content="#/pulls/1">"##));
+
+    Ok(())
+}
+
+#[test]
+fn test_export_unifies_zero_js_and_vite_spa_multi_repo() -> Result<(), Box<dyn std::error::Error>> {
+    use sendforge::export::multi::export_multi_repository;
+
+    let dir = tempdir()?;
+    let repos_dir = dir.path().join("repos");
+    let export_dir = dir.path().join("exported_hub");
+    let frontend_dist = dir.path().join("vite_dist");
+
+    init_bare_repo(&repos_dir.join("alpha.git"), &InitOptions::default())?;
+    init_bare_repo(
+        &repos_dir.join("alice").join("backend.git"),
+        &InitOptions::default(),
+    )?;
+
+    fs::create_dir_all(frontend_dist.join("assets"))?;
+    fs::write(
+        frontend_dist.join("index.html"),
+        r#"<!DOCTYPE html><html><head>
+  <script type="module" src="./assets/index-HUB999.js"></script>
+  <link rel="stylesheet" href="./assets/index-CSS888.css">
+</head><body><div id="app">bare</div></body></html>"#,
+    )?;
+    fs::write(
+        frontend_dist.join("assets/index-HUB999.js"),
+        b"/* hub js */",
+    )?;
+    fs::write(frontend_dist.join("assets/index-CSS888.css"), b"/* css */")?;
+    fs::write(frontend_dist.join("manifest.json"), b"{}")?;
+
+    let options = ExportOptions {
+        frontend_dist: Some(frontend_dist),
+        base_url: None,
+        no_objects: true,
+    };
+    export_multi_repository(&repos_dir, &export_dir, &options)?;
+
+    // Root hub dashboard preserves zero-JS portfolio AND loads Vite SPA
+    let root_html = fs::read_to_string(export_dir.join("index.html"))?;
+    assert!(root_html.contains("Sendforge Hub"));
+    assert!(root_html.contains("alpha/"));
+    assert!(root_html.contains("alice/backend/"));
+    assert!(root_html.contains(r#"<script type="module" src="assets/index-HUB999.js"></script>"#));
+    assert!(root_html.contains(r#"<link rel="stylesheet" href="assets/index-CSS888.css">"#));
+    assert!(export_dir.join("assets/index-HUB999.js").is_file());
+
+    // Flat repo (depth 1) uses ../ for shared assets and hub breadcrumb
+    let alpha_html = fs::read_to_string(export_dir.join("alpha/index.html"))?;
+    assert!(
+        alpha_html.contains(r#"<script type="module" src="../assets/index-HUB999.js"></script>"#)
+    );
+    assert!(alpha_html.contains(r#"<meta name="sendforge-hub-url" content="../">"#));
+
+    // Nested owner/repo (depth 2) uses ../../ for shared assets and hub breadcrumb
+    let nested_html = fs::read_to_string(export_dir.join("alice/backend/index.html"))?;
+    assert!(nested_html
+        .contains(r#"<script type="module" src="../../assets/index-HUB999.js"></script>"#));
+    assert!(nested_html.contains(r#"<meta name="sendforge-hub-url" content="../../">"#));
+
+    // Root _headers covers flat and nested Git object paths
+    let headers = fs::read_to_string(export_dir.join("_headers"))?;
+    assert!(headers.contains("/*/objects/*"));
+    assert!(headers.contains("/*/*/objects/*"));
+    assert!(headers.contains("/*/*/objects/pack/*.pack"));
+
+    Ok(())
+}

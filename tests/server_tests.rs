@@ -179,3 +179,42 @@ fn test_symlink_containment_validation() -> Result<(), Box<dyn std::error::Error
 
     Ok(())
 }
+
+#[test]
+fn test_etag_includes_mtime_and_serve_cli_supports_frontend_dist(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let file_path = dir.path().join("HEAD");
+    std::fs::write(&file_path, b"ref: refs/heads/aaaa\n")?;
+    let meta1 = std::fs::metadata(&file_path)?;
+    let etag1 = sendforge::server::compute_file_etag(&meta1);
+    assert!(
+        etag1.matches('-').count() == 2,
+        "ETag must include length and mtime components: {etag1}"
+    );
+
+    // Wait briefly so filesystem mtime advances even on coarse-grained filesystems
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&file_path, b"ref: refs/heads/bbbb\n")?;
+    let meta2 = std::fs::metadata(&file_path)?;
+    assert_eq!(meta1.len(), meta2.len());
+    let etag2 = sendforge::server::compute_file_etag(&meta2);
+    assert_ne!(
+        etag1, etag2,
+        "Equal-length updated file must produce a distinct ETag"
+    );
+
+    // Verify `sendforge serve --help` advertises `--frontend-dist`
+    let bin_path = env!("CARGO_BIN_EXE_sendforge");
+    let output = std::process::Command::new(bin_path)
+        .args(["serve", "--help"])
+        .output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--frontend-dist"),
+        "serve --help must expose --frontend-dist flag"
+    );
+
+    Ok(())
+}

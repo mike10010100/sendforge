@@ -196,3 +196,47 @@ fn test_signature_parsing_clock_warp_safety() -> Result<(), Box<dyn std::error::
 
     Ok(())
 }
+
+#[test]
+fn test_read_loose_object_rejects_non_hex_size_mismatch_and_sha_tampering(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sendforge::repo::objects::parse_raw_object_bytes;
+
+    let dir = tempdir()?;
+    let repo_path = dir.path();
+
+    // 1. 40-char path traversal string containing non-hex characters must fail as InvalidRef
+    let non_hex_40 = "../../../../../../../../../../../etc/pw1";
+    assert_eq!(non_hex_40.len(), 40);
+    let res_non_hex = read_loose_object(repo_path, non_hex_40);
+    assert!(matches!(res_non_hex, Err(SendforgeError::InvalidRef(_))));
+
+    // 2. Declared header size mismatch in parse_raw_object_bytes must fail as InvalidObject
+    let mismatched = b"blob 999\0hello";
+    assert!(matches!(
+        parse_raw_object_bytes(mismatched),
+        Err(SendforgeError::InvalidObject(_))
+    ));
+
+    // 3. Valid loose object stored under wrong SHA filename must fail SHA-1 integrity verification
+    let real_content = b"tampered content";
+    let real_sha = compute_object_sha(ObjectType::Blob, real_content);
+    let wrong_sha = "0123456789abcdef0123456789abcdef01234567";
+    assert_ne!(real_sha, wrong_sha);
+
+    let obj_dir = repo_path.join("objects").join(&wrong_sha[..2]);
+    fs::create_dir_all(&obj_dir)?;
+    let mut raw = format!("blob {}\0", real_content.len()).into_bytes();
+    raw.extend_from_slice(real_content);
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw)?;
+    fs::write(obj_dir.join(&wrong_sha[2..]), enc.finish()?)?;
+
+    let res_tampered = read_loose_object(repo_path, wrong_sha);
+    assert!(matches!(
+        res_tampered,
+        Err(SendforgeError::InvalidObject(_))
+    ));
+
+    Ok(())
+}

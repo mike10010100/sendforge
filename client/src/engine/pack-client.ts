@@ -46,6 +46,11 @@ export interface RawGitPayload {
   readonly data: Uint8Array;
 }
 
+function readHeaderSafe(res: Response, name: string): string | null {
+  const hdrs = (res as { readonly headers?: Pick<Headers, 'get'> }).headers;
+  return typeof hdrs?.get === 'function' ? hdrs.get(name) : null;
+}
+
 /**
  * HTTP RFC 7233 Byte-Range Git Packfile Client.
  * Fetches and resolves individual packed Git objects via byte-range requests
@@ -60,7 +65,8 @@ export class PackClient {
   public readonly deltaCache: DeltaBaseCache;
   private readonly offsetTypes = new Map<string, GitObjectType>();
   private readonly maxDeltaDepth: number;
-  public readonly packFileSize?: number | undefined;
+  public packFileSize?: number | undefined;
+  private packSizeProbed = false;
   private readonly inFlightRanges = new Map<string, Promise<Uint8Array>>();
 
   constructor(
@@ -117,9 +123,69 @@ export class PackClient {
   }
 
   /**
-   * Fetches and parses a Git object by 40-character hexadecimal SHA-1 OID.
+   * Lazily probes total `.pack` file size via HTTP HEAD only when Content-Range
+   * did not reveal the total size and a tail object exceeded the 64 KiB window.
    */
-  public async fetchObjectBySha(shaHex: string, client?: GitRepositoryClient): Promise<GitObject> {
+  private async probePackFileSizeOnce(): Promise<number | undefined> {
+    if (this.packFileSize !== undefined || this.packSizeProbed) {
+      return this.packFileSize;
+    }
+    this.packSizeProbed = true;
+    try {
+      const res = await fetch(this.packUrl, { method: 'HEAD' });
+      if (res.ok) {
+        const lenHeader = readHeaderSafe(res, 'content-length');
+        if (lenHeader) {
+          const parsed = parseInt(lenHeader, 10);
+          if (Number.isFinite(parsed) && parsed > 20) {
+            this.packFileSize = parsed;
+          }
+        }
+      }
+    } catch {
+      // Ignore HEAD failure; caller will rethrow original decompression error
+    }
+    return this.packFileSize;
+  }
+
+  /**
+   * Inflates zlib payload starting at `ptr` within `chunk`, transparently fetching
+   * the remaining tail bytes if an unknown-size tail object spanned past `knownEndOffset`.
+   */
+  private async inflateChunkPayload(
+    chunk: Uint8Array,
+    ptr: number,
+    offset: number,
+    knownEndOffset: number
+  ): Promise<Uint8Array> {
+    try {
+      return inflateZlibSync(chunk.subarray(ptr));
+    } catch (initialErr) {
+      const totalSize = this.packFileSize ?? (await this.probePackFileSizeOnce());
+      if (totalSize === undefined) {
+        throw initialErr;
+      }
+      const tailEnd = totalSize - 21;
+      const fetchedEnd = offset + chunk.length - 1;
+      if (tailEnd <= Math.max(knownEndOffset, fetchedEnd)) {
+        throw initialErr;
+      }
+      const remainder = await this.fetchRange(fetchedEnd + 1, tailEnd);
+      const combined = new Uint8Array(chunk.length + remainder.length);
+      combined.set(chunk, 0);
+      combined.set(remainder, chunk.length);
+      return inflateZlibSync(combined.subarray(ptr));
+    }
+  }
+
+  /**
+   * Fetches and parses a Git object by 40-character hexadecimal SHA-1 OID,
+   * returning both the parsed object and its lossless raw payload.
+   */
+  public async fetchObjectWithRawBySha(
+    shaHex: string,
+    client?: GitRepositoryClient
+  ): Promise<{ readonly object: GitObject; readonly raw: RawGitPayload }> {
     const cleanSha = shaHex.toLowerCase().trim();
     const idx = await this.loadIndex();
     const range = idx.findObjectRange(cleanSha, this.packFileSize);
@@ -148,7 +214,18 @@ export class PackClient {
       );
     }
 
-    return this.parseTypedObject(raw.type, raw.data, cleanSha);
+    return {
+      object: this.parseTypedObject(raw.type, raw.data, cleanSha),
+      raw,
+    };
+  }
+
+  /**
+   * Fetches and parses a Git object by 40-character hexadecimal SHA-1 OID.
+   */
+  public async fetchObjectBySha(shaHex: string, client?: GitRepositoryClient): Promise<GitObject> {
+    const { object } = await this.fetchObjectWithRawBySha(shaHex, client);
+    return object;
   }
 
   /**
@@ -208,12 +285,25 @@ export class PackClient {
       });
 
       if (res.status === 206) {
+        const contentRange = readHeaderSafe(res, 'content-range');
+        if (contentRange && this.packFileSize === undefined) {
+          const totalMatch = /\/(\d+)$/.exec(contentRange);
+          if (totalMatch?.[1]) {
+            const totalParsed = parseInt(totalMatch[1], 10);
+            if (Number.isFinite(totalParsed) && totalParsed > 20) {
+              this.packFileSize = totalParsed;
+            }
+          }
+        }
         return new Uint8Array(await res.arrayBuffer());
       }
 
       if (res.status === 200) {
         // Server ignored Range header and returned full response
         const full = new Uint8Array(await res.arrayBuffer());
+        if (this.packFileSize === undefined && full.length > 20) {
+          this.packFileSize = full.length;
+        }
         return full.subarray(start, end + 1);
       }
 
@@ -302,8 +392,7 @@ export class PackClient {
         throw new MalformedPackfileError(`Unexpected raw type: ${rawType}`);
       }
 
-      const compressedPayload = chunk.subarray(ptr);
-      const payload = inflateZlibSync(compressedPayload);
+      const payload = await this.inflateChunkPayload(chunk, ptr, offset, knownEndOffset);
       if (payload.length !== uncompressedSize) {
         throw new MalformedPackfileError(
           `Inflated object size mismatch: header expects ${uncompressedSize}, inflated ${payload.length}`
@@ -347,7 +436,7 @@ export class PackClient {
         );
       }
 
-      const deltaPayload = inflateZlibSync(chunk.subarray(ptr));
+      const deltaPayload = await this.inflateChunkPayload(chunk, ptr, offset, knownEndOffset);
 
       // Resolve base object offset range
       const idx = await this.loadIndex();
@@ -388,7 +477,7 @@ export class PackClient {
       ptr += 20;
       const baseShaHex = binaryShaToHex(baseShaBytes);
 
-      const deltaPayload = inflateZlibSync(chunk.subarray(ptr));
+      const deltaPayload = await this.inflateChunkPayload(chunk, ptr, offset, knownEndOffset);
 
       let baseObj: RawGitPayload | null = null;
 
@@ -404,10 +493,18 @@ export class PackClient {
           client
         );
       } else if (client !== undefined) {
-        // 2. Try fetching base object via the repository client
-        const fullObj = await client.getObject(baseShaHex);
-        const rawData = this.serializeObjectPayload(fullObj);
-        baseObj = { type: fullObj.type, data: rawData };
+        // 2. Prefer lossless raw bytes from repository client so byte-offset deltas never drift
+        const rawFromClient =
+          typeof client.getRawObject === 'function'
+            ? await client.getRawObject(baseShaHex)
+            : null;
+        if (rawFromClient !== null) {
+          baseObj = rawFromClient;
+        } else {
+          const fullObj = await client.getObject(baseShaHex);
+          const rawData = this.serializeObjectPayload(fullObj);
+          baseObj = { type: fullObj.type, data: rawData };
+        }
       }
 
       if (baseObj === null) {

@@ -43,10 +43,64 @@ export function escapeHtml(str: string): string {
     .replace(/'/g, '&#039;');
 }
 
+/**
+ * Validates and sanitizes a URL for safe use in HTML href/src attributes.
+ * Permits relative paths, fragments, http:, https:, and mailto: URLs;
+ * neutralizes javascript:, vbscript:, data:, protocol-relative //, and control characters.
+ */
+export function sanitizeUrl(rawUrl: string): string {
+  // Decode common HTML entities produced by prior escaping so scheme checks see the real URL
+  const decoded = rawUrl
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>');
+
+  // Strip leading/trailing whitespace and ASCII control characters
+  let cleaned = '';
+  for (let i = 0; i < decoded.length; i++) {
+    const code = decoded.charCodeAt(i);
+    if (code >= 32 && code !== 127) {
+      cleaned += decoded.charAt(i);
+    }
+  }
+  cleaned = cleaned.trim();
+  if (!cleaned) {
+    return '#';
+  }
+
+  // Reject protocol-relative URLs (e.g. //evil.com)
+  if (cleaned.startsWith('//')) {
+    return '#';
+  }
+
+  // Check for scheme before first '/', '?', or '#'
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx !== -1) {
+    const slashIdx = cleaned.indexOf('/');
+    const queryIdx = cleaned.indexOf('?');
+    const hashIdx = cleaned.indexOf('#');
+    const firstDelimiter = Math.min(
+      slashIdx === -1 ? Infinity : slashIdx,
+      queryIdx === -1 ? Infinity : queryIdx,
+      hashIdx === -1 ? Infinity : hashIdx
+    );
+
+    if (colonIdx < firstDelimiter) {
+      const scheme = cleaned.slice(0, colonIdx).toLowerCase();
+      if (scheme !== 'http' && scheme !== 'https' && scheme !== 'mailto') {
+        return '#';
+      }
+    }
+  }
+
+  return escapeHtml(cleaned);
+}
+
 function stripFormattingHtmlTags(text: string): string {
   return text
-    .replace(/^<\/?(p|div|center|span)(\s+[^>]*)?>/gi, '')
-    .replace(/<\/?(p|div|center|span)(\s+[^>]*)?>$/gi, '')
+    .replace(/^<\/?(p|div|center|span)\s*>$/gi, '')
     .trim();
 }
 
@@ -142,8 +196,10 @@ export function renderMarkdown(markdown: string): string {
       flushBlockquote();
       flushTable();
       if (inCodeBlock) {
+        const safeLang = /^[a-zA-Z0-9_+-]+$/.test(codeLang) ? codeLang : '';
+        const classAttr = safeLang ? ` class="language-${safeLang}"` : '';
         htmlParts.push(
-          `<pre><code class="language-${escapeHtml(codeLang)}">${escapeHtml(
+          `<pre><code${classAttr}>${escapeHtml(
             codeLines.join('\n')
           )}</code></pre>`
         );
@@ -265,52 +321,51 @@ export function renderMarkdown(markdown: string): string {
 }
 
 function formatInlineMarkdown(text: string): string {
-  let res = text;
-
-  // Linked badges/images: [![alt](imgUrl)](linkUrl)
-  res = res.replace(
-    /\[!\[([^\]]*)\]\(([^)]+)\)\]\(([^)]+)\)/g,
-    '<a href="$3" target="_blank" rel="noopener noreferrer"><img src="$2" alt="$1" class="md-badge" /></a>'
-  );
-
-  // Standalone images: ![alt](imgUrl)
-  res = res.replace(
-    /!\[([^\]]*)\]\(([^)]+)\)/g,
-    '<img src="$2" alt="$1" class="md-image" />'
-  );
-
-  // Raw <a><img .../></a> if present
-  res = res.replace(
-    /<a\s+href="([^"]+)"\s*>\s*<img\s+src="([^"]+)"\s*(?:alt="([^"]*)")?\s*\/?>\s*<\/a>/gi,
-    '<a href="$1" target="_blank" rel="noopener noreferrer"><img src="$2" alt="$3" class="md-badge" /></a>'
-  );
-
-  // Raw <img .../> if present
-  res = res.replace(
-    /<img\s+src="([^"]+)"\s*(?:alt="([^"]*)")?\s*(?:width="[^"]*")?\s*\/?>/gi,
-    '<img src="$1" alt="$2" class="md-image" />'
-  );
-
-  // Preserve inline code spans: `code`
+  // 1. Preserve inline code spans first so raw HTML/markdown inside backticks stays literal
   const codeSpans: string[] = [];
-  res = res.replace(/`([^`]+)`/g, (_match, p1: string) => {
+  let res = text.replace(/`([^`]+)`/g, (_match, p1: string) => {
     codeSpans.push(escapeHtml(p1));
-    return `__CODE_SPAN_${codeSpans.length - 1}__`;
+    return `\uE000CODE_SPAN_${codeSpans.length - 1}\uE001`;
   });
 
-  // Regular links: [label](url)
+  // 2. Escape ALL remaining raw HTML before applying Markdown inline transforms
+  res = escapeHtml(res);
+
+  // 3. Linked badges/images: [![alt](imgUrl)](linkUrl)
   res = res.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+|[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+    /\[!\[([^\]]*)\]\(([^)\s]+)\)\]\(([^)\s]+)\)/g,
+    (_match, alt: string, imgUrl: string, linkUrl: string) => {
+      const safeHref = sanitizeUrl(linkUrl);
+      const safeSrc = sanitizeUrl(imgUrl);
+      return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer"><img src="${safeSrc}" alt="${alt}" class="md-badge" /></a>`;
+    }
   );
 
-  // Bold: **text**
+  // 4. Standalone images: ![alt](imgUrl)
+  res = res.replace(
+    /!\[([^\]]*)\]\(([^)\s]+)\)/g,
+    (_match, alt: string, imgUrl: string) => {
+      const safeSrc = sanitizeUrl(imgUrl);
+      return `<img src="${safeSrc}" alt="${alt}" class="md-image" />`;
+    }
+  );
+
+  // 5. Regular links: [label](url)
+  res = res.replace(
+    /\[([^\]]+)\]\(([^)\s]+)\)/g,
+    (_match, label: string, url: string) => {
+      const safeHref = sanitizeUrl(url);
+      return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    }
+  );
+
+  // 6. Bold: **text**
   res = res.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  // Italic: *text*
+  // 7. Italic: *text*
   res = res.replace(/\*([^*]+)\*/g, '<em>$1</em>');
 
-  // Restore inline code spans
-  res = res.replace(/__CODE_SPAN_(\d+)__/g, (_match, idxStr: string) => {
+  // 8. Restore inline code spans
+  res = res.replace(/\uE000CODE_SPAN_(\d+)\uE001/g, (_match, idxStr: string) => {
     const idx = parseInt(idxStr, 10);
     return `<code>${codeSpans[idx] ?? ''}</code>`;
   });

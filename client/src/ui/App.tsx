@@ -7,9 +7,9 @@ import type {
   GitCommitObject,
   GitTreeObject,
   RepoMeta,
-  RepoStats,
 } from '../engine/types.js';
 import { computeTreeFullDiff } from '../worker/diff-algo.js';
+import { diffClient } from '../worker/diff-client.js';
 import type { FileDiff } from '../worker/diff-types.js';
 import { BlobView } from './BlobView.js';
 import { CommitLog } from './CommitLog.js';
@@ -29,18 +29,26 @@ import { useEventListener, useStableCallback } from './hooks/useLifecycle.js';
 
 export interface AppProps {
   readonly baseUrl?: string;
+  readonly hubUrl?: string;
+}
+
+function detectHubUrl(explicitHubUrl?: string): string | null {
+  if (explicitHubUrl !== undefined) {
+    return explicitHubUrl.trim() || null;
+  }
+  if (typeof document !== 'undefined') {
+    const metaEl = document.querySelector('meta[name="sendforge-hub-url"]');
+    const content = metaEl?.getAttribute('content')?.trim();
+    if (content) {
+      return content;
+    }
+  }
+  return null;
 }
 
 function deriveCloneUrl(meta: RepoMeta | null, baseUrl?: string): string {
-  if (
-    meta &&
-    'clone_url' in meta &&
-    typeof (meta as { readonly clone_url?: unknown }).clone_url === 'string'
-  ) {
-    const customUrl = (meta as { readonly clone_url: string }).clone_url;
-    if (customUrl) {
-      return customUrl;
-    }
+  if (meta?.clone_url) {
+    return meta.clone_url;
   }
   if (typeof window !== 'undefined' && window.location.origin && window.location.origin !== 'null') {
     const origin = window.location.origin;
@@ -60,10 +68,11 @@ function deriveCloneUrl(meta: RepoMeta | null, baseUrl?: string): string {
   return `https://sendforge.local/${repoName}.git`;
 }
 
-export const App: FunctionalComponent<AppProps> = ({ baseUrl = '' }) => {
+export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl }) => {
   const [client] = useState(() => new GitRepositoryClient(baseUrl));
   const [collabClient] = useState(() => new CollabClient(baseUrl));
   const [meta, setMeta] = useState<RepoMeta | null>(null);
+  const resolvedHubUrl = detectHubUrl(hubUrl);
 
   const [currentRef, setCurrentRef] = useState<string>('main');
   const [activeTab, setActiveTab] = useState<'code' | 'commits' | 'issues' | 'pulls'>('code');
@@ -203,7 +212,9 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '' }) => {
         setCurrentCommit(commit);
 
         const parentSha = commit.parents[0] ?? null;
-        const diffs = await computeTreeFullDiff(client, parentSha, commitOid);
+        const diffs = await computeTreeFullDiff(client, parentSha, commitOid, {
+          computeBatch: (items, opts) => diffClient.computeBatchDiff(items, opts),
+        });
         setFileDiffs(diffs);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -296,7 +307,31 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '' }) => {
 
   const [forgeIndex, setForgeIndex] = useState<ForgeIndex | null>(null);
 
-  // Load initial repository metadata & collaboration catalogs
+  const stableApplyRoute = useStableCallback((hash: string, defaultRef: string) => {
+    const route = parseRoute(hash);
+    if (route.type === 'code' && !route.ref && !route.path) {
+      void loadRefState(defaultRef, '');
+      return;
+    }
+    if (route.type === 'code') {
+      const targetRef = route.ref ?? defaultRef;
+      setActiveTab('code');
+      setCurrentRef(targetRef);
+      void loadRefState(targetRef, route.path ?? '');
+      return;
+    }
+    if (route.type === 'commits') {
+      const targetRef = route.ref ?? defaultRef;
+      setActiveTab('commits');
+      setCurrentRef(targetRef);
+      void loadRefState(targetRef, '');
+      return;
+    }
+    handleRouteChange(hash);
+    void loadRefState(defaultRef, '');
+  });
+
+  // Load initial repository metadata & collaboration catalogs ONCE per client/baseUrl
   useEffect(() => {
     let isMounted = true;
     const initMeta = async () => {
@@ -316,7 +351,9 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '' }) => {
         } catch {
           // If meta.json fails, check if repos.json is present for Forge Hub mode
           try {
-            const resp = await fetch(`${baseUrl}repos.json`);
+            const normalizedBase = baseUrl.replace(/\/+$/, '');
+            const reposUrl = normalizedBase ? `${normalizedBase}/repos.json` : 'repos.json';
+            const resp = await fetch(reposUrl);
             if (resp.ok) {
               loadedIndex = (await resp.json()) as ForgeIndex;
             }
@@ -356,7 +393,7 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '' }) => {
 
           const hash = typeof window !== 'undefined' ? window.location.hash : '';
           if (hash) {
-            handleRouteChange(hash);
+            stableApplyRoute(hash, defaultRef);
           } else {
             void loadRefState(defaultRef, '');
           }
@@ -376,7 +413,7 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '' }) => {
     return () => {
       isMounted = false;
     };
-  }, [baseUrl, client, collabClient, handleRouteChange, loadRefState]);
+  }, [baseUrl, client, collabClient, loadRefState, stableApplyRoute]);
 
   const handleHashChange = useStableCallback(() => {
     if (typeof window !== 'undefined') {
@@ -507,15 +544,10 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '' }) => {
     : null;
 
   // Counts for top navbar badges
-  const extendedStats = meta?.stats as (RepoStats & {
-    readonly open_issue_count?: number | undefined;
-    readonly open_pull_count?: number | undefined;
-  }) | undefined;
-
   const openIssuesCount =
-    extendedStats?.open_issue_count ?? issues.filter((i) => i.status === 'open').length;
+    meta?.stats.open_issue_count ?? issues.filter((i) => i.status === 'open').length;
   const openPullsCount =
-    extendedStats?.open_pull_count ?? pulls.filter((p) => p.status === 'open').length;
+    meta?.stats.open_pull_count ?? pulls.filter((p) => p.status === 'open').length;
   const commitsCount = meta?.stats.commit_count ?? commitHistory.length;
 
   if (forgeIndex && !meta) {
@@ -536,15 +568,19 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '' }) => {
       <header className="header">
         <div className="header-top">
           <div className="repo-brand">
-            <a
-              href="../"
-              className="hub-breadcrumb-link"
-              title="Back to Forge Hub"
-              data-testid="hub-breadcrumb-link"
-            >
-              🏛️ Forge Hub
-            </a>
-            <span className="breadcrumb-separator">/</span>
+            {resolvedHubUrl && (
+              <>
+                <a
+                  href={resolvedHubUrl}
+                  className="hub-breadcrumb-link"
+                  title="Back to Forge Hub"
+                  data-testid="hub-breadcrumb-link"
+                >
+                  🏛️ Forge Hub
+                </a>
+                <span className="breadcrumb-separator">/</span>
+              </>
+            )}
             <span className="repo-icon">📦</span>
             <a
               href="#/"

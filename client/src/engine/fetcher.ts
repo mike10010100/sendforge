@@ -1,8 +1,9 @@
 import { inflateZlib } from './inflator.js';
-import { PackClient } from './pack-client.js';
+import { PackClient, type RawGitPayload } from './pack-client.js';
 import {
   computeSha1Hex,
   OidMismatchError,
+  parseEnvelopeHeader,
   parseLooseObjectEnvelope,
 } from './parser.js';
 import type {
@@ -38,6 +39,7 @@ export interface TreeFileItem {
 export class GitRepositoryClient {
   private readonly baseUrl: string;
   private readonly memoryCache = new Map<GitOid, GitObject>();
+  private readonly rawObjectCache = new Map<GitOid, RawGitPayload>();
   private readonly inFlightRequests = new Map<GitOid, Promise<GitObject>>();
   private readonly maxCacheSize: number;
   private cachedMeta: RepoMeta | null = null;
@@ -122,7 +124,9 @@ export class GitRepositoryClient {
     try {
       const meta = await this.getMeta();
       if (trimmed === 'HEAD') {
-        return meta.head.sha;
+        if (meta.head?.sha) {
+          return meta.head.sha;
+        }
       }
       for (const branch of meta.branches) {
         if (branch.name === trimmed || `refs/heads/${branch.name}` === trimmed) {
@@ -182,6 +186,22 @@ export class GitRepositoryClient {
 
     this.inFlightRequests.set(normalizedOid, fetchPromise);
     return fetchPromise;
+  }
+
+  /**
+   * Returns the lossless raw decompressed payload `(type, Uint8Array)` for a Git object,
+   * fetching and caching it if not already in memory. Used by cross-pack REF_DELTA resolution
+   * so delta byte offsets apply to the exact original object bytes.
+   */
+  public async getRawObject(oid: GitOid): Promise<RawGitPayload | null> {
+    const normalizedOid = oid.toLowerCase();
+    const cachedRaw = this.rawObjectCache.get(normalizedOid);
+    if (cachedRaw !== undefined) {
+      return cachedRaw;
+    }
+
+    await this.getObject(normalizedOid);
+    return this.rawObjectCache.get(normalizedOid) ?? null;
   }
 
   public async getCommit(oid: GitOid): Promise<GitCommitObject> {
@@ -427,8 +447,9 @@ export class GitRepositoryClient {
             );
           }
 
+          const envelope = parseEnvelopeHeader(uncompressed);
           const parsed = parseLooseObjectEnvelope(uncompressed, oid);
-          this.putCache(oid, parsed);
+          this.putCache(oid, parsed, { type: envelope.type, data: envelope.payload });
           return parsed;
         }
       }
@@ -444,8 +465,8 @@ export class GitRepositoryClient {
       for (const packClient of this.packClients) {
         try {
           if (await packClient.hasObject(oid)) {
-            const obj = await packClient.fetchObjectBySha(oid, this);
-            this.putCache(oid, obj);
+            const { object: obj, raw } = await packClient.fetchObjectWithRawBySha(oid, this);
+            this.putCache(oid, obj, raw);
             return obj;
           }
         } catch (err) {
@@ -465,13 +486,17 @@ export class GitRepositoryClient {
     throw new ObjectNotFoundError(oid, 404);
   }
 
-  private putCache(oid: GitOid, obj: GitObject): void {
+  private putCache(oid: GitOid, obj: GitObject, raw?: RawGitPayload): void {
     if (this.memoryCache.size >= this.maxCacheSize) {
       const oldestKey = this.memoryCache.keys().next().value;
       if (oldestKey !== undefined) {
         this.memoryCache.delete(oldestKey);
+        this.rawObjectCache.delete(oldestKey);
       }
     }
     this.memoryCache.set(oid, obj);
+    if (raw !== undefined) {
+      this.rawObjectCache.set(oid, raw);
+    }
   }
 }

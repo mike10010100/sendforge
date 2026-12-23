@@ -86,7 +86,7 @@ cd /tmp/my-work
 echo "# Hello Sendforge" > README.md
 git add README.md
 git commit -m "feat: initial commit"
-git push origin master
+git push origin main
 ```
 
 ### 4. Serve Statically

@@ -6,10 +6,274 @@ pub use dashboard::render_dashboard_html;
 
 use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag};
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
 use crate::collab::models::{Comment, Issue, IssueStatus, PullRequest, PullRequestStatus};
 use crate::meta::SendforgeRepoMeta;
 use crate::repo::objects::{CommitObject, TreeEntry};
+
+/// Discovered frontend SPA asset paths relative to a distribution directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrontendAssets {
+    /// Relative stylesheet paths (e.g. `assets/index-HASH.css` or `style.css`).
+    pub stylesheets: Vec<String>,
+    /// Relative ES module script paths (e.g. `assets/index-HASH.js` or `app.js`).
+    pub scripts: Vec<String>,
+    /// Whether `manifest.json` exists in the frontend distribution directory.
+    pub has_manifest: bool,
+}
+
+/// Parameters controlling how compiled frontend SPA assets and navigation metadata
+/// are injected into a pre-rendered zero-JS HTML page.
+#[derive(Debug, Clone)]
+pub struct AssetInjection<'a> {
+    /// Discovered frontend SPA stylesheets, scripts, and manifest presence.
+    pub assets: &'a FrontendAssets,
+    /// Relative or base-URL prefix prepended to asset paths (e.g. `""`, `"../"`, `"../../"`).
+    pub asset_prefix: &'a str,
+    /// Optional `<meta name="sendforge-base-url">` value for nested detail pages (e.g. `".."`).
+    pub base_url_meta: Option<&'a str>,
+    /// Optional `<meta name="sendforge-initial-route">` value (e.g. `"#/pulls/1"`).
+    pub initial_route: Option<&'a str>,
+    /// Optional `<meta name="sendforge-hub-url">` value for multi-repo hub breadcrumbs.
+    pub hub_url: Option<&'a str>,
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let needle = attr_name.as_bytes();
+    let mut i = 0;
+
+    while i + needle.len() + 1 < bytes.len() {
+        let preceded_by_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
+        if preceded_by_ws
+            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
+            && bytes[i + needle.len()] == b'='
+        {
+            let mut val_start = i + needle.len() + 1;
+            while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                val_start += 1;
+            }
+            if val_start >= bytes.len() {
+                return None;
+            }
+            let quote = bytes[val_start];
+            if quote == b'"' || quote == b'\'' {
+                let inner_start = val_start + 1;
+                if let Some(rel_end) = bytes[inner_start..].iter().position(|&b| b == quote) {
+                    return Some(tag[inner_start..inner_start + rel_end].to_string());
+                }
+                return None;
+            }
+            let mut val_end = val_start;
+            while val_end < bytes.len()
+                && !bytes[val_end].is_ascii_whitespace()
+                && bytes[val_end] != b'>'
+                && bytes[val_end] != b'/'
+            {
+                val_end += 1;
+            }
+            return Some(tag[val_start..val_end].to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn normalize_rel_asset_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("//")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+    {
+        return None;
+    }
+
+    let mut clean = trimmed;
+    loop {
+        if let Some(rest) = clean.strip_prefix("./") {
+            clean = rest;
+        } else if let Some(rest) = clean.strip_prefix('/') {
+            clean = rest;
+        } else {
+            break;
+        }
+    }
+
+    if clean.is_empty() || clean.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+
+    Some(clean.to_string())
+}
+
+/// Discovers hashed CSS/JS/manifest assets from a compiled Vite `dist/` directory,
+/// falling back to legacy `style.css` / `app.js` if `index.html` is absent.
+#[must_use]
+pub fn discover_frontend_assets(dist_dir: &Path) -> FrontendAssets {
+    let mut assets = FrontendAssets {
+        stylesheets: Vec::new(),
+        scripts: Vec::new(),
+        has_manifest: dist_dir.join("manifest.json").is_file(),
+    };
+
+    if let Ok(index_html) = fs::read_to_string(dist_dir.join("index.html")) {
+        let mut cursor = index_html.as_str();
+        while let Some(lt) = cursor.find('<') {
+            let after_lt = &cursor[lt..];
+            let Some(gt) = after_lt.find('>') else {
+                break;
+            };
+            let tag = &after_lt[..=gt];
+            let lower_prefix = tag.get(..8).unwrap_or(tag).to_ascii_lowercase();
+
+            if lower_prefix.starts_with("<link ") || lower_prefix.starts_with("<link\t") {
+                if let (Some(rel), Some(href)) = (
+                    extract_html_attr(tag, "rel"),
+                    extract_html_attr(tag, "href"),
+                ) {
+                    if rel.eq_ignore_ascii_case("stylesheet") {
+                        if let Some(clean_href) = normalize_rel_asset_path(&href) {
+                            if !assets.stylesheets.contains(&clean_href) {
+                                assets.stylesheets.push(clean_href);
+                            }
+                        }
+                    }
+                }
+            } else if lower_prefix.starts_with("<script ") || lower_prefix.starts_with("<script\t")
+            {
+                if let (Some(script_type), Some(src)) = (
+                    extract_html_attr(tag, "type"),
+                    extract_html_attr(tag, "src"),
+                ) {
+                    if script_type.eq_ignore_ascii_case("module") {
+                        if let Some(clean_src) = normalize_rel_asset_path(&src) {
+                            if !assets.scripts.contains(&clean_src) {
+                                assets.scripts.push(clean_src);
+                            }
+                        }
+                    }
+                }
+            }
+
+            cursor = &after_lt[gt + 1..];
+        }
+    }
+
+    if assets.stylesheets.is_empty() && dist_dir.join("style.css").is_file() {
+        assets.stylesheets.push("style.css".to_string());
+    }
+    if assets.scripts.is_empty() && dist_dir.join("app.js").is_file() {
+        assets.scripts.push("app.js".to_string());
+    }
+
+    assets
+}
+
+fn is_placeholder_asset_line(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        r#"<link rel="stylesheet" href="/style.css">"#
+            | r#"<link rel="stylesheet" href="style.css">"#
+            | r#"<link rel="stylesheet" href="../style.css">"#
+            | r#"<script type="module" src="/app.js"></script>"#
+            | r#"<script type="module" src="app.js"></script>"#
+            | r#"<script type="module" src="../app.js"></script>"#
+    )
+}
+
+/// Injects discovered Vite SPA assets and navigation metadata into a pre-rendered HTML document,
+/// preserving the complete zero-JS HTML body inside `<div id="app">`.
+#[must_use]
+pub fn inject_frontend_assets(html: &str, cfg: &AssetInjection<'_>) -> String {
+    let has_real_assets = !cfg.assets.stylesheets.is_empty() || !cfg.assets.scripts.is_empty();
+    let mut head_additions = String::new();
+
+    if cfg.assets.has_manifest && !html.contains(r#"rel="manifest""#) {
+        let manifest_href = escape_html(&format!("{}manifest.json", cfg.asset_prefix));
+        let _ = writeln!(
+            head_additions,
+            r#"  <link rel="manifest" href="{manifest_href}">"#
+        );
+        if !html.contains(r#"name="theme-color""#) {
+            let _ = writeln!(
+                head_additions,
+                r##"  <meta name="theme-color" content="#161b22">"##
+            );
+        }
+    }
+
+    if let Some(base_meta) = cfg.base_url_meta {
+        if !base_meta.is_empty() && !html.contains(r#"name="sendforge-base-url""#) {
+            let base_esc = escape_html(base_meta);
+            let _ = writeln!(
+                head_additions,
+                r#"  <meta name="sendforge-base-url" content="{base_esc}">"#
+            );
+        }
+    }
+
+    if let Some(route) = cfg.initial_route {
+        if !route.is_empty() && !html.contains(r#"name="sendforge-initial-route""#) {
+            let route_esc = escape_html(route);
+            let _ = writeln!(
+                head_additions,
+                r#"  <meta name="sendforge-initial-route" content="{route_esc}">"#
+            );
+        }
+    }
+
+    if let Some(hub) = cfg.hub_url {
+        if !hub.is_empty() && !html.contains(r#"name="sendforge-hub-url""#) {
+            let hub_esc = escape_html(hub);
+            let _ = writeln!(
+                head_additions,
+                r#"  <meta name="sendforge-hub-url" content="{hub_esc}">"#
+            );
+        }
+    }
+
+    if has_real_assets {
+        for css in &cfg.assets.stylesheets {
+            let href = escape_html(&format!("{}{css}", cfg.asset_prefix));
+            let _ = writeln!(head_additions, r#"  <link rel="stylesheet" href="{href}">"#);
+        }
+        for js in &cfg.assets.scripts {
+            let src = escape_html(&format!("{}{js}", cfg.asset_prefix));
+            let _ = writeln!(
+                head_additions,
+                r#"  <script type="module" src="{src}"></script>"#
+            );
+        }
+    }
+
+    if head_additions.is_empty() && !has_real_assets {
+        return html.to_string();
+    }
+
+    let mut out = String::with_capacity(html.len() + head_additions.len());
+    let mut injected = false;
+    for line in html.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if has_real_assets && is_placeholder_asset_line(trimmed) {
+            continue;
+        }
+        if !injected && trimmed.eq_ignore_ascii_case("</head>") {
+            out.push_str(&head_additions);
+            injected = true;
+        }
+        out.push_str(line);
+    }
+
+    out
+}
 
 /// Active navigation tab indicator for pre-rendered pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +344,24 @@ pub fn get_og_image(meta: &SendforgeRepoMeta) -> String {
     "/og-card.png".to_string()
 }
 
+fn sanitize_markdown_url(dest_url: CowStr<'_>) -> CowStr<'_> {
+    let cleaned: String = dest_url
+        .chars()
+        .filter(|&c| (c as u32) >= 32 && (c as u32) != 127)
+        .collect();
+    let trimmed = cleaned.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("//")
+    {
+        CowStr::Borrowed("#")
+    } else {
+        dest_url
+    }
+}
+
 /// Renders a `CommonMark` Markdown document into sanitized HTML.
 #[must_use]
 pub fn render_markdown(markdown_text: &str) -> String {
@@ -101,45 +383,23 @@ pub fn render_markdown(markdown_text: &str) -> String {
             dest_url,
             title,
             id,
-        }) => {
-            let lower = dest_url.trim_start().to_ascii_lowercase();
-            let safe_url = if lower.starts_with("javascript:")
-                || lower.starts_with("vbscript:")
-                || lower.starts_with("data:text/html")
-            {
-                CowStr::Borrowed("#")
-            } else {
-                dest_url
-            };
-            Event::Start(Tag::Link {
-                link_type,
-                dest_url: safe_url,
-                title,
-                id,
-            })
-        }
+        }) => Event::Start(Tag::Link {
+            link_type,
+            dest_url: sanitize_markdown_url(dest_url),
+            title,
+            id,
+        }),
         Event::Start(Tag::Image {
             link_type,
             dest_url,
             title,
             id,
-        }) => {
-            let lower = dest_url.trim_start().to_ascii_lowercase();
-            let safe_url = if lower.starts_with("javascript:")
-                || lower.starts_with("vbscript:")
-                || lower.starts_with("data:text/html")
-            {
-                CowStr::Borrowed("#")
-            } else {
-                dest_url
-            };
-            Event::Start(Tag::Image {
-                link_type,
-                dest_url: safe_url,
-                title,
-                id,
-            })
-        }
+        }) => Event::Start(Tag::Image {
+            link_type,
+            dest_url: sanitize_markdown_url(dest_url),
+            title,
+            id,
+        }),
         other => other,
     });
 
@@ -340,8 +600,8 @@ pub fn render_index_html(
       <table class="tree-table">
         <thead>
           <tr>
+            <th>Type</th>
             <th>Name</th>
-            <th>Mode</th>
             <th>SHA</th>
           </tr>
         </thead>
@@ -652,6 +912,8 @@ pub fn render_issues_html(meta: &SendforgeRepoMeta, issues: &[Issue]) -> String 
         .count();
 
     let items_html = build_issue_list_items(issues);
+    let og_url = get_og_url(meta, "issues.html");
+    let og_image = get_og_image(meta);
 
     format!(
         r#"<!DOCTYPE html>
@@ -662,15 +924,15 @@ pub fn render_issues_html(meta: &SendforgeRepoMeta, issues: &[Issue]) -> String 
   <title>Issues - {repo_name_esc} - Sendforge</title>
   <meta name="description" content="{desc_esc}">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="https://www.sendforge.dev/issues.html">
-  <meta property="og:site_name" content="Sendforge">
+  <meta property="og:url" content="{og_url}">
+  <meta property="og:site_name" content="{repo_name_esc}">
   <meta property="og:title" content="Issues — {repo_name_esc}">
   <meta property="og:description" content="{desc_esc}">
-  <meta property="og:image" content="https://www.sendforge.dev/og-card.png">
+  <meta property="og:image" content="{og_image}">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Issues — {repo_name_esc}">
   <meta name="twitter:description" content="{desc_esc}">
-  <meta name="twitter:image" content="https://www.sendforge.dev/og-card.png">
+  <meta name="twitter:image" content="{og_image}">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>

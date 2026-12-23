@@ -164,9 +164,11 @@ export function createTarGzArchive(
   for (const file of files) {
     const cleanFilePath = file.path.replace(/^\/+/, '');
     const fullPath = cleanPrefix ? `${cleanPrefix}/${cleanFilePath}` : cleanFilePath;
-    const fileData = file.data;
-    let mode = file.mode ?? 0o100644;
-    mode = mode & 0o7777;
+    const rawMode = file.mode ?? 0o100644;
+    const isSymlink = (rawMode & 0o170000) === 0o120000;
+    const fileData = isSymlink ? new Uint8Array(0) : file.data;
+    const linkTarget = isSymlink ? new TextDecoder('utf-8').decode(file.data) : '';
+    const mode = rawMode & 0o7777;
 
     const header = new Uint8Array(512);
 
@@ -210,8 +212,14 @@ export function createTarGzArchive(
       header[i] = 0x20;
     }
 
-    // Typeflag: '0' for normal file
-    header[156] = 0x30;
+    // Typeflag: '2' for symlink, '0' for normal file
+    header[156] = isSymlink ? 0x32 : 0x30;
+
+    // Linkname: (100 bytes at offset 157) for symlinks
+    if (isSymlink && linkTarget) {
+      const encodedLink = encoder.encode(linkTarget);
+      header.set(encodedLink.subarray(0, 100), 157);
+    }
 
     // Magic: "ustar\0" (6 bytes)
     header.set(encoder.encode('ustar\0'), 257);
@@ -302,7 +310,8 @@ export async function exportRepositorySnapshot(
   onProgress?: (completed: number, total: number) => void
 ): Promise<Uint8Array> {
   const treeFiles = await client.listAllTreeFiles(rootTreeOid);
-  const total = treeFiles.length;
+  const exportableFiles = treeFiles.filter((item) => !item.entry.isSubmodule);
+  const total = exportableFiles.length;
 
   if (total === 0) {
     onProgress?.(0, 0);
@@ -314,7 +323,7 @@ export async function exportRepositorySnapshot(
   const entries: ArchiveFileEntry[] = [];
 
   for (let i = 0; i < total; i++) {
-    const item = treeFiles[i];
+    const item = exportableFiles[i];
     if (!item) continue;
     const blob = await client.getBlob(item.entry.oid);
 

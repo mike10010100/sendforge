@@ -107,15 +107,44 @@ export interface RepoStats {
   readonly commit_count: number;
   readonly branch_count: number;
   readonly tag_count: number;
+  readonly file_count?: number | undefined;
+  readonly pull_count?: number | undefined;
+  readonly open_pull_count?: number | undefined;
+  readonly issue_count?: number | undefined;
+  readonly open_issue_count?: number | undefined;
+}
+
+export interface RepoCommitSummary {
+  readonly id: GitOid;
+  readonly short_id: string;
+  readonly tree: GitOid;
+  readonly parents: readonly GitOid[];
+  readonly author: {
+    readonly name: string;
+    readonly email: string;
+    readonly timestamp: number;
+    readonly date: string;
+  };
+  readonly committer: {
+    readonly name: string;
+    readonly email: string;
+    readonly timestamp: number;
+    readonly date: string;
+  };
+  readonly message: string;
+  readonly summary: string;
 }
 
 export interface RepoMeta {
   readonly name: string;
   readonly description: string | null;
+  readonly owner?: string | null | undefined;
+  readonly clone_url?: string | null | undefined;
   readonly default_branch: string;
   readonly branches: readonly RepoBranch[];
   readonly tags: readonly RepoTag[];
-  readonly head: RepoHead;
+  readonly head?: RepoHead | null | undefined;
+  readonly latest_commit?: RepoCommitSummary | null | undefined;
   readonly stats: RepoStats;
   readonly has_readme: boolean;
   readonly readme_filename: string | null;

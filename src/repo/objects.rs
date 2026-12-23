@@ -135,25 +135,42 @@ pub struct TagObject {
 
 /// Reads and decompresses a loose Git object from the repository.
 ///
+/// Validates that `sha` is a strict 40-character hex SHA-1 (preventing path traversal),
+/// verifies header size matches payload length, and checks SHA-1 content integrity.
+///
 /// # Errors
-/// Returns `SendforgeError::ObjectNotFound` if the loose object file does not exist,
+/// Returns `SendforgeError::InvalidRef` if `sha` is not a valid 40-hex SHA-1,
+/// `SendforgeError::ObjectNotFound` if the loose object file does not exist,
 /// `SendforgeError::Decompression` if zlib inflation fails, or
-/// `SendforgeError::InvalidObject` if the header is malformed.
+/// `SendforgeError::InvalidObject` if the header, size, or SHA-1 checksum is invalid.
 pub fn read_loose_object(repo_path: &Path, sha: &str) -> Result<RawObject> {
-    if sha.len() != 40 {
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(SendforgeError::InvalidRef(format!(
             "Object SHA must be 40 hex characters: {sha}"
         )));
     }
 
-    let obj_path = repo_path.join("objects").join(&sha[..2]).join(&sha[2..]);
+    let sha_lower = sha.to_ascii_lowercase();
+    let obj_path = repo_path
+        .join("objects")
+        .join(&sha_lower[..2])
+        .join(&sha_lower[2..]);
 
     if !obj_path.is_file() {
         return Err(SendforgeError::ObjectNotFound(sha.to_string()));
     }
 
     let compressed = std::fs::read(&obj_path)?;
-    decompress_raw_object(&compressed, sha)
+    let raw = decompress_raw_object(&compressed, sha)?;
+
+    let computed_sha = compute_object_sha(raw.object_type, &raw.data);
+    if computed_sha != sha_lower {
+        return Err(SendforgeError::InvalidObject(format!(
+            "Object SHA-1 integrity mismatch for {sha}: computed {computed_sha}"
+        )));
+    }
+
+    Ok(raw)
 }
 
 /// Decompresses raw zlib bytes into a `RawObject`.
@@ -198,6 +215,12 @@ pub fn parse_raw_object_bytes(decompressed: &[u8]) -> Result<RawObject> {
         .map_err(|e| SendforgeError::InvalidObject(format!("Invalid object size number: {e}")))?;
 
     let data = decompressed[null_pos + 1..].to_vec();
+    if data.len() != size {
+        return Err(SendforgeError::InvalidObject(format!(
+            "Object size mismatch: header declared {size} bytes, actual payload has {} bytes",
+            data.len()
+        )));
+    }
 
     Ok(RawObject {
         object_type,

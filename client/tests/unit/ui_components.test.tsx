@@ -164,7 +164,8 @@ describe('UI Components & Renderers', () => {
     const html = render(<CommitLog commits={commits} />);
     expect(html).toContain('Initial commit message');
     expect(html).toContain('Linus');
-    expect(html).toContain('Verified');
+    expect(html).toContain('Signed (unverified)');
+    expect(html).not.toContain('✓ Verified');
     expect(html).toContain('4b825dc');
   });
 

@@ -7,9 +7,12 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SendforgeError};
-use crate::export::{copy_dir_all, export_static_site, ExportOptions};
-use crate::meta::generate_repo_metadata;
-use crate::prerender::render_dashboard_html;
+use crate::export::{copy_dir_except_index, export_static_site_internal, ExportOptions};
+use crate::meta::{generate_repo_metadata, SendforgeRepoMeta};
+use crate::prerender::{
+    discover_frontend_assets, inject_frontend_assets, render_dashboard_html, AssetInjection,
+    FrontendAssets,
+};
 use crate::repo::is_bare_repo;
 use crate::repo::refs::atomic_write_file;
 
@@ -273,17 +276,47 @@ pub fn export_multi_repository(
 
     fs::create_dir_all(output_dir)?;
 
+    let root_assets = if let Some(ref dist_path) = options.frontend_dist {
+        if dist_path.is_dir() {
+            discover_frontend_assets(dist_path)
+        } else {
+            return Err(SendforgeError::InvalidArgument(format!(
+                "Frontend dist directory does not exist: {}",
+                dist_path.display()
+            )));
+        }
+    } else {
+        FrontendAssets::default()
+    };
+
     let mut repo_cards = Vec::with_capacity(discovered_repos.len());
 
     for discovered in &discovered_repos {
         let sub_output = output_dir.join(&discovered.relative_path);
         fs::create_dir_all(&sub_output)?;
 
-        // Export individual repository static site
-        export_static_site(&discovered.full_path, &sub_output, options)?;
+        let segment_depth = discovered
+            .relative_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .count()
+            .max(1);
+        let rel_to_hub = "../".repeat(segment_depth);
 
-        // Generate metadata for portfolio index card
-        let meta = generate_repo_metadata(&discovered.full_path, None)?;
+        // Export individual repository static site, referencing shared root SPA assets
+        export_static_site_internal(
+            &discovered.full_path,
+            &sub_output,
+            options,
+            Some((&root_assets, &rel_to_hub)),
+            Some(&rel_to_hub),
+        )?;
+
+        // Reuse already-generated meta.json for portfolio index card when available
+        let meta: SendforgeRepoMeta = fs::read_to_string(sub_output.join("meta.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .map_or_else(|| generate_repo_metadata(&discovered.full_path, None), Ok)?;
         let card = build_repo_card(discovered, &meta);
         repo_cards.push(card);
     }
@@ -303,23 +336,27 @@ pub fn export_multi_repository(
     let json_bytes = serde_json::to_vec_pretty(&forge_index)?;
     atomic_write_file(&output_dir.join("repos.json"), &json_bytes)?;
 
-    // If frontend SPA dist is provided, merge it into the root output directory
+    // If frontend SPA dist is provided, merge it once into the root output directory
+    // (skipping Vite's bare index.html so zero-JS dashboard HTML is preserved)
     if let Some(ref dist_path) = options.frontend_dist {
-        if dist_path.is_dir() {
-            copy_dir_all(dist_path, output_dir)?;
-        } else {
-            return Err(SendforgeError::InvalidArgument(format!(
-                "Frontend dist directory does not exist: {}",
-                dist_path.display()
-            )));
-        }
+        copy_dir_except_index(dist_path, output_dir)?;
     }
 
-    // Render and write zero-JS static root Forge Dashboard HTML fallback
-    let dashboard_html = render_dashboard_html(&forge_index);
+    // Render zero-JS static root Forge Dashboard HTML and inject real Vite SPA assets
+    let dashboard_raw_html = render_dashboard_html(&forge_index);
+    let dashboard_html = inject_frontend_assets(
+        &dashboard_raw_html,
+        &AssetInjection {
+            assets: &root_assets,
+            asset_prefix: "",
+            base_url_meta: None,
+            initial_route: None,
+            hub_url: None,
+        },
+    );
     atomic_write_file(&output_dir.join("index.html"), dashboard_html.as_bytes())?;
 
-    // Write root _headers file
+    // Write root _headers file covering root dashboard + flat and nested sub-repositories
     let headers_content = r"/*
   Access-Control-Allow-Origin: *
   Access-Control-Allow-Methods: GET, HEAD, OPTIONS
@@ -332,6 +369,54 @@ pub fn export_multi_repository(
 
 /index.html
   Content-Type: text/html; charset=utf-8
+  Cache-Control: no-cache
+
+/*/objects/*
+  Content-Type: application/x-git-loose-object
+  Cache-Control: public, max-age=31536000, immutable
+
+/*/*/objects/*
+  Content-Type: application/x-git-loose-object
+  Cache-Control: public, max-age=31536000, immutable
+
+/*/objects/pack/*.pack
+  Content-Type: application/x-git-packed-objects
+  Cache-Control: public, max-age=31536000, immutable
+
+/*/*/objects/pack/*.pack
+  Content-Type: application/x-git-packed-objects
+  Cache-Control: public, max-age=31536000, immutable
+
+/*/objects/pack/*.idx
+  Content-Type: application/x-git-packed-objects-toc
+  Cache-Control: public, max-age=31536000, immutable
+
+/*/*/objects/pack/*.idx
+  Content-Type: application/x-git-packed-objects-toc
+  Cache-Control: public, max-age=31536000, immutable
+
+/*/info/refs
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+
+/*/*/info/refs
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+
+/*/HEAD
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+
+/*/*/HEAD
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache
+
+/*/meta.json
+  Content-Type: application/json; charset=utf-8
+  Cache-Control: no-cache
+
+/*/*/meta.json
+  Content-Type: application/json; charset=utf-8
   Cache-Control: no-cache
 ";
     atomic_write_file(&output_dir.join("_headers"), headers_content.as_bytes())?;

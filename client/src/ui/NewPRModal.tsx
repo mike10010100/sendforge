@@ -6,6 +6,7 @@ import type { PullRequest } from '../engine/collab-client.js';
 import type { CommitSummary } from '../engine/dag.js';
 import { findMergeBase, getCommitHistoryRange } from '../engine/dag.js';
 import { computeTreeFullDiff } from '../worker/diff-algo.js';
+import { diffClient } from '../worker/diff-client.js';
 import type { FileDiff } from '../worker/diff-types.js';
 import { generateFormatPatchRange, formatSinglePatch } from '../engine/patch.js';
 import { formatRelativeTime, formatSha, renderMarkdown } from './utils.js';
@@ -298,7 +299,9 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
         if (isCancelled()) return;
         setCommitsInRange(commits);
 
-        const diffs = await computeTreeFullDiff(client, lca, sSha);
+        const diffs = await computeTreeFullDiff(client, lca, sSha, {
+          computeBatch: (items, opts) => diffClient.computeBatchDiff(items, opts),
+        });
         if (isCancelled()) return;
         setFileDiffs(diffs);
 

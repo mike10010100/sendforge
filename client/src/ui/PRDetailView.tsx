@@ -5,6 +5,7 @@ import { loadReviewNotes } from '../engine/collab-client.js';
 import { findMergeBase, getCommitHistoryRange, type CommitSummary } from '../engine/dag.js';
 import type { GitRepositoryClient } from '../engine/fetcher.js';
 import { attachReviewNotes, computeTreeFullDiff } from '../worker/diff-algo.js';
+import { diffClient } from '../worker/diff-client.js';
 import type { FileDiff, SplitDiffRow } from '../worker/diff-types.js';
 import {
   formatIsoDate,
@@ -118,7 +119,9 @@ export const PRDetailView: FunctionalComponent<PRDetailViewProps> = ({
       let diffs: readonly FileDiff[] = [];
       if (pr.headCommit) {
         try {
-          diffs = await computeTreeFullDiff(client, baseSha, pr.headCommit);
+          diffs = await computeTreeFullDiff(client, baseSha, pr.headCommit, {
+            computeBatch: (items, opts) => diffClient.computeBatchDiff(items, opts),
+          });
         } catch {
           diffs = [];
         }

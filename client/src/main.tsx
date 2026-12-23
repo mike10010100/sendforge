@@ -29,6 +29,18 @@ export function registerServiceWorker(): Promise<ServiceWorkerRegistration | nul
 
 const container = document.getElementById('app');
 if (container) {
-  render(<App />, container);
+  const baseUrlAttr =
+    document.querySelector('meta[name="sendforge-base-url"]')?.getAttribute('content')?.trim();
+  // Default to '.' (current directory) so nested multi-repo paths (/owner/repo/) fetch
+  // relative ./meta.json and ./objects/* instead of root-absolute /meta.json.
+  const baseUrlMeta = baseUrlAttr && baseUrlAttr.length > 0 ? baseUrlAttr : '.';
+  const initialRouteMeta =
+    document.querySelector('meta[name="sendforge-initial-route"]')?.getAttribute('content')?.trim();
+  if (initialRouteMeta && !window.location.hash) {
+    window.history.replaceState(null, '', initialRouteMeta);
+  }
+  // Clear pre-rendered zero-JS HTML fallback cleanly before mounting interactive SPA
+  container.replaceChildren();
+  render(<App baseUrl={baseUrlMeta} />, container);
   void registerServiceWorker();
 }
