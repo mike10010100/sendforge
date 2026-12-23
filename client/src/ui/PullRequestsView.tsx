@@ -388,6 +388,16 @@ export const PullRequestsView: FunctionalComponent<PullRequestsViewProps> = ({
 
                       <span className="pr-number-badge">#{pr.number || pr.id}</span>
 
+                      {pr.source === 'inbox' && (
+                        <span
+                          className="label-badge"
+                          data-testid="inbox-source-badge"
+                          title="Submitted via Edge Write Inbox (pending git sync)"
+                        >
+                          Edge Inbox
+                        </span>
+                      )}
+
                       {pr.labels.map((l) => (
                         <span key={l} className="label-badge">
                           {l}

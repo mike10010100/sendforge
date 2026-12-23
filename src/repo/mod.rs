@@ -1,6 +1,7 @@
 //! Bare Git repository initialization, inspection, and traversal.
 
 pub mod objects;
+pub mod pack;
 pub mod refs;
 
 use std::collections::HashSet;
@@ -12,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use crate::error::{Result, SendforgeError};
 use crate::repo::objects::{
-    parse_commit, parse_tree, read_loose_object, CommitObject, ObjectType, TreeEntry,
+    parse_commit, parse_tree, read_object, CommitObject, ObjectType, TreeEntry,
 };
 use crate::repo::refs::{atomic_write_file, update_server_info};
 
@@ -192,8 +193,8 @@ pub fn load_commit_history(
 
         visited.insert(current_sha.clone());
 
-        let Ok(raw) = read_loose_object(repo_path, &current_sha) else {
-            break; // Reached end of accessible loose objects
+        let Ok(raw) = read_object(repo_path, &current_sha) else {
+            break; // Reached end of accessible objects
         };
 
         if raw.object_type != ObjectType::Commit {
@@ -222,7 +223,7 @@ pub fn load_commit_tree(repo_path: &Path, tree_sha: &str) -> Result<Vec<TreeEntr
         return Ok(Vec::new());
     }
 
-    let raw = read_loose_object(repo_path, tree_sha)?;
+    let raw = read_object(repo_path, tree_sha)?;
     if raw.object_type != ObjectType::Tree {
         return Err(SendforgeError::InvalidObject(format!(
             "Expected tree object for {tree_sha}, found {}",
@@ -256,7 +257,7 @@ pub fn find_readme_in_tree(
             .iter()
             .find(|e| !e.is_dir && e.name.to_lowercase() == *candidate)
         {
-            let raw_blob = read_loose_object(repo_path, &entry.sha)?;
+            let raw_blob = read_object(repo_path, &entry.sha)?;
             let text = String::from_utf8_lossy(&raw_blob.data).into_owned();
             return Ok(Some((entry.name.clone(), text)));
         }

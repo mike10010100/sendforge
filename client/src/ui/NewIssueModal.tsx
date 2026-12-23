@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { FunctionalComponent } from 'preact';
-import type { Issue } from '../engine/collab-client.js';
-import { escapeShellDoubleQuotes } from '../engine/edge-client.js';
+import { normalizeIssue, type Issue } from '../engine/collab-client.js';
+import { escapeShellDoubleQuotes, type EdgeGatewayClient } from '../engine/edge-client.js';
 import { useFocusTrap } from './hooks/useFocusTrap.js';
 import { renderMarkdown } from './utils.js';
 
@@ -16,6 +16,8 @@ export interface NewIssueModalProps {
   readonly existingIssues?: readonly Issue[] | undefined;
   /** Optional callback fired when an issue is created or exported */
   readonly onIssueCreated?: ((issue: Issue) => void) | undefined;
+  /** Optional opt-in Edge Write Inbox client (null/undefined keeps pure-static mode) */
+  readonly edgeClient?: EdgeGatewayClient | null | undefined;
 }
 
 export interface IssueDraft {
@@ -121,6 +123,7 @@ export const NewIssueModal: FunctionalComponent<NewIssueModalProps> = ({
   repoName,
   existingIssues = [],
   onIssueCreated,
+  edgeClient = null,
 }) => {
   const nextNumber = useMemo(() => {
     let maxNum = 0;
@@ -150,6 +153,9 @@ export const NewIssueModal: FunctionalComponent<NewIssueModalProps> = ({
 
   const [copiedCommand, setCopiedCommand] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [authToken, setAuthToken] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [edgeNotice, setEdgeNotice] = useState<string | null>(null);
 
   const modalContentRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -180,6 +186,8 @@ export const NewIssueModal: FunctionalComponent<NewIssueModalProps> = ({
     }
 
     setValidationError(null);
+    setEdgeNotice(null);
+    setIsSubmitting(false);
     setCopiedCommand(false);
     setTimeout(() => {
       titleInputRef.current?.focus();
@@ -282,12 +290,55 @@ export const NewIssueModal: FunctionalComponent<NewIssueModalProps> = ({
     triggerDownload(`issue-${cleanId}.json`, dataBytes, 'application/json');
   };
 
+  const submitToEdgeInbox = async (localIssue: Issue) => {
+    if (!edgeClient) return;
+    setIsSubmitting(true);
+    try {
+      const trimmedToken = authToken.trim();
+      const result = await edgeClient.submitIssueWithFallback({
+        ...(repoName ? { repo: repoName } : {}),
+        title: localIssue.title,
+        description: localIssue.description,
+        author: localIssue.author,
+        labels: localIssue.labels,
+        customId: localIssue.id,
+        ...(trimmedToken ? { authToken: trimmedToken } : {}),
+      });
+
+      if (result.success) {
+        const persisted = (result.data ? normalizeIssue(result.data) : null) ?? {
+          ...localIssue,
+          source: 'inbox' as const,
+        };
+        removeDraftFromStorage(repoName);
+        onIssueCreated?.(persisted);
+        onClose();
+        return;
+      }
+
+      if (result.fallbackUsed) {
+        setEdgeNotice(
+          result.error
+            ? `Edge Inbox unavailable (${result.error}). Draft saved offline — use the Git push command below.`
+            : 'Edge Inbox unavailable. Draft saved offline — use the Git push command below.'
+        );
+        return;
+      }
+
+      setValidationError(result.error ?? 'Edge Inbox rejected this submission.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleSubmit = () => {
+    if (isSubmitting) return;
     if (!title.trim()) {
       setValidationError('Title is required.');
       return;
     }
     setValidationError(null);
+    setEdgeNotice(null);
 
     const now = Math.floor(Date.now() / 1000);
     const newIssue: Issue = {
@@ -305,6 +356,11 @@ export const NewIssueModal: FunctionalComponent<NewIssueModalProps> = ({
       labels: selectedLabels,
       comments: [],
     };
+
+    if (edgeClient) {
+      void submitToEdgeInbox(newIssue);
+      return;
+    }
 
     removeDraftFromStorage(repoName);
     onIssueCreated?.(newIssue);
@@ -380,6 +436,24 @@ export const NewIssueModal: FunctionalComponent<NewIssueModalProps> = ({
             }}
           >
             ⚠️ {validationError}
+          </div>
+        )}
+
+        {/* Edge Offline Fallback Notice */}
+        {edgeNotice && (
+          <div
+            data-testid="issue-edge-fallback-notice"
+            style={{
+              backgroundColor: 'rgba(210, 153, 34, 0.15)',
+              border: '1px solid rgba(210, 153, 34, 0.45)',
+              color: '#d29922',
+              padding: '8px 12px',
+              borderRadius: 'var(--radius-md)',
+              fontSize: '13px',
+              marginBottom: '16px',
+            }}
+          >
+            📡 {edgeNotice}
           </div>
         )}
 
@@ -578,6 +652,26 @@ export const NewIssueModal: FunctionalComponent<NewIssueModalProps> = ({
           </div>
         </div>
 
+        {/* Optional Edge Inbox Bearer Token (in-memory only) */}
+        {edgeClient && (
+          <div style={{ marginBottom: '16px' }}>
+            <label style={{ display: 'block', fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
+              Edge Inbox Bearer Token (optional — kept in memory only)
+            </label>
+            <input
+              type="password"
+              autoComplete="off"
+              className="finder-input"
+              placeholder="Paste write token if required by this forge..."
+              value={authToken}
+              onInput={(e) => {
+                setAuthToken(e.currentTarget.value);
+              }}
+              data-testid="issue-edge-token-input"
+            />
+          </div>
+        )}
+
         {/* Git Push Command Generator Card */}
         <div
           className="box"
@@ -661,10 +755,15 @@ export const NewIssueModal: FunctionalComponent<NewIssueModalProps> = ({
             <button
               type="button"
               className="btn btn-sm btn-primary"
+              disabled={isSubmitting}
               onClick={handleSubmit}
               data-testid="submit-issue-btn"
             >
-              Create Issue (Cmd+↵)
+              {isSubmitting
+                ? 'Submitting...'
+                : edgeClient
+                ? 'Submit to Edge Inbox (Cmd+↵)'
+                : 'Create Issue (Cmd+↵)'}
             </button>
           </div>
         </div>

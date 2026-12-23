@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import * as pako from 'pako';
 import {
   computeSha1,
   getStorageBackend,
@@ -15,11 +16,24 @@ import {
   updateGitRef,
   validateRefName,
   validateRepoName,
+  verifyWriteAuth,
 } from '../../functions/api/submit/storage.js';
 import { handleIssueSubmission } from '../../functions/api/submit/issue.js';
 import { handlePRSubmission } from '../../functions/api/submit/pr.js';
+import { handleListOverlayIssues } from '../../functions/api/collab/issues.js';
+import { handleListOverlayPulls } from '../../functions/api/collab/pulls.js';
+import { handleInboxExport } from '../../functions/api/inbox/export.js';
 import { EdgeGatewayClient, escapeShellDoubleQuotes } from '../src/engine/edge-client.js';
+import {
+  CollabClient,
+  mergeIssuesWithOverlay,
+  mergePullRequestsWithOverlay,
+  type Issue,
+  type PullRequest,
+} from '../src/engine/collab-client.js';
 import type {
+  EdgeEnv,
+  InboxExportBundle,
   KVNamespaceLike,
   R2BucketLike,
   R2ObjectBodyLike,
@@ -95,10 +109,14 @@ describe('Milestone 4: Serverless Edge Write Gateway & Storage Layer', () => {
       expect(blobResult.oid).toMatch(/^[0-9a-f]{40}$/);
       expect(blobResult.storagePath).toBe(`test-owner/test-repo/objects/${blobResult.oid.slice(0, 2)}/${blobResult.oid.slice(2)}`);
 
-      // Verify loose blob is readable
+      // Verify loose blob is stored zlib-compressed and inflates to canonical Git loose object
       const storedBlobBytes = await memory.get(blobResult.storagePath);
       expect(storedBlobBytes).toBeDefined();
-      expect(storedBlobBytes).toEqual(blobResult.rawBlob);
+      expect(storedBlobBytes).toEqual(blobResult.compressedBlob);
+      if (storedBlobBytes) {
+        const inflated = pako.inflate(storedBlobBytes);
+        expect(inflated).toEqual(blobResult.rawBlob);
+      }
 
       // Write and read ref
       await updateGitRef(memory, 'test-owner/test-repo', 'refs/issues/1', blobResult.oid);
@@ -224,8 +242,13 @@ describe('Milestone 4: Serverless Edge Write Gateway & Storage Layer', () => {
       const blob = await saveGitLooseBlob(r2Backend, 'repo-a', 'R2 Loose Blob Test');
       expect(blob.oid).toMatch(/^[0-9a-f]{40}$/);
 
-      const retrieved = await r2Backend.getText(blob.storagePath);
-      expect(retrieved).toContain('R2 Loose Blob Test');
+      const retrievedBytes = await r2Backend.get(blob.storagePath);
+      expect(retrievedBytes).not.toBeNull();
+      if (retrievedBytes) {
+        const inflatedText = new TextDecoder().decode(pako.inflate(retrievedBytes));
+        expect(inflatedText).toContain('blob ');
+        expect(inflatedText).toContain('R2 Loose Blob Test');
+      }
 
       const storageFactoryR2 = getStorageBackend({ STORAGE_BUCKET: mockR2 });
       expect(storageFactoryR2).toBeInstanceOf(R2StorageBackend);
@@ -345,7 +368,7 @@ describe('Milestone 4: Serverless Edge Write Gateway & Storage Layer', () => {
   // 4. Edge API Endpoint: POST /api/submit/issue
   // =========================================================================
   describe('4. Serverless Edge API: Issue Submission Endpoint', () => {
-    it('creates an issue, synthesizes Git loose blob, and writes refs/issues/<id>', async () => {
+    it('creates an issue in the Edge Write Inbox and exposes it on the read overlay', async () => {
       const storage = new MemoryStorageBackend();
 
       const req = new Request('https://forge.local/api/submit/issue', {
@@ -371,6 +394,7 @@ describe('Milestone 4: Serverless Edge Write Gateway & Storage Layer', () => {
 
       const body = (await res.json()) as {
         success: boolean;
+        inbox_id: string;
         issue: {
           id: string;
           number: number;
@@ -379,32 +403,171 @@ describe('Milestone 4: Serverless Edge Write Gateway & Storage Layer', () => {
           author: { name: string; email: string };
           status: string;
           labels: string[];
+          source?: string;
         };
         ref: string;
         oid: string;
       };
 
       expect(body.success).toBe(true);
+      expect(body.inbox_id).toContain('issue-10-');
       expect(body.issue.id).toBe('10');
       expect(body.issue.number).toBe(10);
       expect(body.issue.title).toBe('Buffer bounds overflow in delta decoder');
       expect(body.issue.author.name).toBe('Security Lead');
       expect(body.issue.labels).toEqual(['security', 'bug']);
+      expect(body.issue.source).toBe('inbox');
       expect(body.ref).toBe('refs/issues/10');
       expect(body.oid).toMatch(/^[0-9a-f]{40}$/);
 
-      // Verify the Git ref in storage points to the loose blob OID
-      const refSha = await readGitRef(storage, 'sendforge/core', 'refs/issues/10');
-      expect(refSha).toBe(body.oid);
+      // Duplicate ID must be rejected with 409 Conflict (no silent overwrite)
+      const dupReq = new Request('https://forge.local/api/submit/issue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo: 'sendforge/core',
+          title: 'Overwrite attempt',
+          custom_id: '10',
+        }),
+      });
+      const dupRes = await handleIssueSubmission(dupReq, undefined, storage);
+      expect(dupRes.status).toBe(409);
 
-      // Verify the loose blob exists and contains the serialized issue
-      const blobBytes = await storage.get(`sendforge/core/objects/${body.oid.slice(0, 2)}/${body.oid.slice(2)}`);
-      expect(blobBytes).not.toBeNull();
-      if (blobBytes) {
-        const rawText = new TextDecoder().decode(blobBytes);
-        expect(rawText).toContain('blob ');
-        expect(rawText).toContain('Buffer bounds overflow in delta decoder');
-      }
+      // Verify read overlay endpoint returns the inbox issue
+      const overlayRes = await handleListOverlayIssues(
+        new Request('https://forge.local/api/collab/issues?repo=sendforge%2Fcore'),
+        undefined,
+        storage
+      );
+      expect(overlayRes.status).toBe(200);
+      const overlayItems = (await overlayRes.json()) as { id: string; title: string; source: string }[];
+      expect(overlayItems.length).toBe(1);
+      expect(overlayItems[0]?.id).toBe('10');
+      expect(overlayItems[0]?.title).toBe('Buffer bounds overflow in delta decoder');
+      expect(overlayItems[0]?.source).toBe('inbox');
+    });
+
+    it('fails closed with 503 when persistent storage is unbound, enforces Bearer token auth, and enforces rate limits', async () => {
+      // 1. Unbound storage -> 503 Service Unavailable (no ephemeral RAM drop)
+      const unboundReq = new Request('https://forge.local/api/submit/issue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Should fail closed' }),
+      });
+      const unboundRes = await handleIssueSubmission(unboundReq, {});
+      expect(unboundRes.status).toBe(503);
+
+      // 2. Storage bound via env without any auth mode -> 503 disabled by default
+      const storage = new MemoryStorageBackend();
+      const noAuthEnv: EdgeEnv = {};
+      const noAuthReq = new Request('https://forge.local/api/submit/issue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'No auth configured' }),
+      });
+      const noAuthRes = await handleIssueSubmission(noAuthReq, noAuthEnv, storage);
+      expect(noAuthRes.status).toBe(503);
+
+      // 3. Bearer token configured -> rejects missing/wrong token with 401, accepts valid token with 201
+      const authedEnv: EdgeEnv = {
+        SENDFORGE_WRITE_TOKEN: 'super-secret-write-token',
+        SENDFORGE_RATE_LIMIT_PER_MIN: '2',
+        SENDFORGE_ALLOWED_ORIGINS: 'https://forge.example.com',
+      };
+      const badTokenRes = await handleIssueSubmission(
+        new Request('https://forge.local/api/submit/issue', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer wrong-token',
+            Origin: 'https://forge.example.com',
+          },
+          body: JSON.stringify({ title: 'Bad token' }),
+        }),
+        authedEnv,
+        storage
+      );
+      expect(badTokenRes.status).toBe(401);
+      expect(badTokenRes.headers.get('Access-Control-Allow-Origin')).toBe('https://forge.example.com');
+
+      const goodReq1 = new Request('https://forge.local/api/submit/issue', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer super-secret-write-token',
+          'CF-Connecting-IP': '198.51.100.10',
+        },
+        body: JSON.stringify({ repo: 'sec/repo', title: 'Authed Issue 1', custom_id: '1' }),
+      });
+      expect((await handleIssueSubmission(goodReq1, authedEnv, storage)).status).toBe(201);
+
+      const goodReq2 = new Request('https://forge.local/api/submit/issue', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer super-secret-write-token',
+          'CF-Connecting-IP': '198.51.100.10',
+        },
+        body: JSON.stringify({ repo: 'sec/repo', title: 'Authed Issue 2', custom_id: '2' }),
+      });
+      expect((await handleIssueSubmission(goodReq2, authedEnv, storage)).status).toBe(201);
+
+      // 3rd request within same minute -> 429 Too Many Requests
+      const rateLimitedReq = new Request('https://forge.local/api/submit/issue', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer super-secret-write-token',
+          'CF-Connecting-IP': '198.51.100.10',
+        },
+        body: JSON.stringify({ repo: 'sec/repo', title: 'Rate limited', custom_id: '3' }),
+      });
+      const rlRes = await handleIssueSubmission(rateLimitedReq, authedEnv, storage);
+      expect(rlRes.status).toBe(429);
+      expect(rlRes.headers.get('Retry-After')).toBe('60');
+
+      // 4. Maintainer inbox export requires valid Bearer token
+      const exportUnauth = await handleInboxExport(
+        new Request('https://forge.local/api/inbox/export?repo=sec%2Frepo'),
+        authedEnv,
+        storage
+      );
+      expect(exportUnauth.status).toBe(401);
+
+      const exportAuthed = await handleInboxExport(
+        new Request('https://forge.local/api/inbox/export?repo=sec%2Frepo', {
+          headers: { Authorization: 'Bearer super-secret-write-token' },
+        }),
+        authedEnv,
+        storage
+      );
+      expect(exportAuthed.status).toBe(200);
+      const bundle = (await exportAuthed.json()) as InboxExportBundle;
+      expect(bundle.version).toBe(1);
+      expect(bundle.repo).toBe('sec/repo');
+      expect(bundle.items.length).toBe(2);
+
+      // 5. Turnstile verification check
+      const turnstileEnv: EdgeEnv = { TURNSTILE_SECRET_KEY: 'ts-secret' };
+      const tsReq = new Request('https://forge.local/api/submit/issue', { method: 'POST' });
+      const tsPass = await verifyWriteAuth(
+        tsReq,
+        turnstileEnv,
+        'valid-turnstile-response',
+        false,
+        () => Promise.resolve(new Response(JSON.stringify({ success: true }), { status: 200 }))
+      );
+      expect(tsPass.ok).toBe(true);
+
+      const tsFail = await verifyWriteAuth(
+        tsReq,
+        turnstileEnv,
+        'bad-turnstile-response',
+        false,
+        () => Promise.resolve(new Response(JSON.stringify({ success: false }), { status: 200 }))
+      );
+      expect(tsFail.ok).toBe(false);
+      expect(tsFail.status).toBe(401);
     });
 
     it('rejects invalid payload schemas and path traversal attacks with 400 Bad Request', async () => {
@@ -488,7 +651,7 @@ describe('Milestone 4: Serverless Edge Write Gateway & Storage Layer', () => {
   // 5. Edge API Endpoint: POST /api/submit/pr
   // =========================================================================
   describe('5. Serverless Edge API: Pull Request Submission Endpoint', () => {
-    it('creates a pull request with patch loose blob, head ref, and meta ref', async () => {
+    it('creates a patch-only pull request in the inbox without writing fake blob OIDs to head_commit', async () => {
       const storage = new MemoryStorageBackend();
 
       const patchText = `From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001
@@ -522,6 +685,7 @@ Subject: [PATCH] Fix bounds check
 
       const body = (await res.json()) as {
         success: boolean;
+        inbox_id: string;
         pull: {
           id: string;
           number: number;
@@ -529,35 +693,58 @@ Subject: [PATCH] Fix bounds check
           source_branch: string;
           target_branch: string;
           head_commit: string;
+          patch?: string;
+          source?: string;
           author: { name: string; email: string };
         };
-        ref: string;
+        ref?: string;
         meta_ref: string;
         oid: string;
       };
 
       expect(body.success).toBe(true);
+      expect(body.inbox_id).toContain('pr-5-');
       expect(body.pull.id).toBe('5');
       expect(body.pull.number).toBe(5);
       expect(body.pull.source_branch).toBe('feat/zero-copy');
       expect(body.pull.author.name).toBe('Alex Engineer');
-      expect(body.ref).toBe('refs/pull/5/head');
+      // Patch-only PR must NEVER populate head_commit or refs/pull/5/head with a blob OID
+      expect(body.pull.head_commit).toBe('');
+      expect(body.pull.patch).toContain('Fix bounds check');
+      expect(body.pull.source).toBe('inbox');
+      expect(body.ref).toBeUndefined();
       expect(body.meta_ref).toBe('refs/pull/5/meta');
+      expect(body.oid).toMatch(/^[0-9a-f]{40}$/);
 
-      // Verify refs in storage
-      const headRefSha = await readGitRef(storage, 'sendforge/core', 'refs/pull/5/head');
-      const metaRefSha = await readGitRef(storage, 'sendforge/core', 'refs/pull/5/meta');
+      // Duplicate PR ID must be rejected with 409 Conflict
+      const dupRes = await handlePRSubmission(
+        new Request('https://forge.local/api/submit/pr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo: 'sendforge/core',
+            title: 'Duplicate PR 5',
+            source_branch: 'feat/other',
+            custom_id: '5',
+          }),
+        }),
+        undefined,
+        storage
+      );
+      expect(dupRes.status).toBe(409);
 
-      expect(headRefSha).toMatch(/^[0-9a-f]{40}$/);
-      expect(metaRefSha).toBe(body.oid);
-
-      // Verify metadata blob in storage
-      const metaBlobBytes = await storage.get(`sendforge/core/objects/${body.oid.slice(0, 2)}/${body.oid.slice(2)}`);
-      expect(metaBlobBytes).not.toBeNull();
-      if (metaBlobBytes) {
-        const metaText = new TextDecoder().decode(metaBlobBytes);
-        expect(metaText).toContain('Implement zero-copy byte range decompression');
-      }
+      // Verify read overlay serves the inbox PR
+      const overlayRes = await handleListOverlayPulls(
+        new Request('https://forge.local/api/collab/pulls?repo=sendforge%2Fcore'),
+        undefined,
+        storage
+      );
+      expect(overlayRes.status).toBe(200);
+      const overlayPulls = (await overlayRes.json()) as { id: string; head_commit: string; patch?: string }[];
+      expect(overlayPulls.length).toBe(1);
+      expect(overlayPulls[0]?.id).toBe('5');
+      expect(overlayPulls[0]?.head_commit).toBe('');
+      expect(overlayPulls[0]?.patch).toContain('Fix bounds check');
     });
 
     it('rejects invalid PR payloads (missing source branch, bad ref characters) with 400', async () => {
@@ -789,6 +976,144 @@ Subject: [PATCH] Fix bounds check
       if (savedPRDrafts[0]) {
         client.clearOfflinePRDraft('my-project', savedPRDrafts[0].id);
         expect(client.getOfflinePRDrafts('my-project').length).toBe(0);
+      }
+    });
+
+    it('surfaces 401/409 client rejections directly without hiding them behind offline fallback, and merges read overlay cleanly', async () => {
+      const storage = new MemoryStorageBackend();
+      const env: EdgeEnv = { SENDFORGE_WRITE_TOKEN: 'edge-token-123' };
+
+      const mockFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const req = new Request(input, init);
+        const url = new URL(req.url);
+        if (url.pathname === '/api/submit/issue') {
+          return handleIssueSubmission(req, env, storage);
+        }
+        if (url.pathname === '/api/collab/issues') {
+          return handleListOverlayIssues(req, env, storage);
+        }
+        if (url.pathname === '/api/collab/pulls') {
+          return handleListOverlayPulls(req, env, storage);
+        }
+        return new Response('Not found', { status: 404 });
+      };
+
+      const unauthedClient = new EdgeGatewayClient({
+        baseUrl: 'https://forge.local',
+        fetchFn: mockFetch,
+      });
+      const rejected = await unauthedClient.submitIssueWithFallback({
+        repo: 'acme/repo',
+        title: 'Unauthorized attempt',
+        customId: '50',
+      });
+      expect(rejected.success).toBe(false);
+      expect(rejected.status).toBe(401);
+      expect(rejected.fallbackUsed).toBe(false);
+
+      const authedClient = new EdgeGatewayClient({
+        baseUrl: 'https://forge.local',
+        authToken: 'edge-token-123',
+        fetchFn: mockFetch,
+      });
+      const created = await authedClient.submitIssueWithFallback({
+        repo: 'acme/repo',
+        title: 'Overlay Issue #50',
+        customId: '50',
+      });
+      expect(created.success).toBe(true);
+      expect(created.status).toBe(201);
+
+      const overlayIssues = await authedClient.fetchOverlayIssues('acme/repo');
+      expect(overlayIssues.length).toBe(1);
+      expect(overlayIssues[0]?.id).toBe('50');
+
+      // Static Git issues take precedence over inbox overlay items sharing the same ID
+      const staticIssues: readonly Issue[] = [
+        {
+          id: '50',
+          number: 50,
+          title: 'Canonical Git Issue #50',
+          description: '',
+          author: { name: 'Maintainer', email: 'm@acme.org' },
+          status: 'open',
+          createdAt: 100,
+          updatedAt: 100,
+          labels: [],
+          comments: [],
+          source: 'git',
+        },
+      ];
+      const deduped = mergeIssuesWithOverlay(staticIssues, [
+        ...overlayIssues,
+        {
+          id: '51',
+          number: 51,
+          title: 'New Inbox Issue #51',
+          description: '',
+          author: { name: 'Contrib', email: 'c@acme.org' },
+          status: 'open',
+          created_at: 200,
+          updated_at: 200,
+          labels: ['inbox'],
+          comments: [],
+        },
+      ]);
+      expect(deduped.map((i) => i.id)).toEqual(['51', '50']);
+      expect(deduped.find((i) => i.id === '50')?.title).toBe('Canonical Git Issue #50');
+      expect(deduped.find((i) => i.id === '51')?.source).toBe('inbox');
+
+      const staticPulls: readonly PullRequest[] = [];
+      const mergedPulls = mergePullRequestsWithOverlay(staticPulls, [
+        {
+          id: '7',
+          number: 7,
+          title: 'Inbox PR #7',
+          description: '',
+          author: { name: 'Contrib', email: 'c@acme.org' },
+          target_branch: 'main',
+          source_branch: 'feat/inbox',
+          head_commit: '',
+          status: 'open',
+          created_at: 300,
+          updated_at: 300,
+          labels: [],
+          comments: [],
+          patch: 'diff --git a/a b/a',
+        },
+      ]);
+      expect(mergedPulls.length).toBe(1);
+      expect(mergedPulls[0]?.source).toBe('inbox');
+      expect(mergedPulls[0]?.patch).toContain('diff --git');
+
+      // CollabClient with edgeClient merges static + overlay without breaking pure-static defaults
+      const collab = new CollabClient('https://nonexistent.invalid', {
+        edgeClient: authedClient,
+        repoName: 'acme/repo',
+      });
+      const combinedIssues = await collab.getIssues(true);
+      expect(combinedIssues.some((i) => i.id === '50' && i.source === 'inbox')).toBe(true);
+    });
+
+    it('binds default globalThis.fetch without Illegal invocation when called as a class method in browsers', async () => {
+      const originalFetch = globalThis.fetch;
+      let invokedWithValidReceiver = false;
+      const receiverCheckedFetch = function (this: unknown): Promise<Response> {
+        if (this !== globalThis && this !== undefined) {
+          throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+        }
+        invokedWithValidReceiver = this === globalThis;
+        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+      };
+
+      globalThis.fetch = receiverCheckedFetch;
+      try {
+        const client = new EdgeGatewayClient({ baseUrl: 'https://forge.local' });
+        const overlay = await client.fetchOverlayIssues('acme/repo');
+        expect(overlay).toEqual([]);
+        expect(invokedWithValidReceiver).toBe(true);
+      } finally {
+        globalThis.fetch = originalFetch;
       }
     });
   });

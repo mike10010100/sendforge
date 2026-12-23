@@ -29,6 +29,7 @@ Traditional Git forges (GitHub, GitLab, Gitea, SourceHut) rely on dynamic backen
 * **🛡️ Bulletproof Safety:**
   * **Rust Core:** Enforces `#![forbid(unsafe_code)]`, strict Clippy deny gates, zero `.unwrap()`/`.expect()`, structured `thiserror` error handling, and clock-warp safe math.
   * **TypeScript Client:** Strict compiler flags (`noImplicitAny`, `strictNullChecks`, `noUncheckedIndexedAccess`), `@typescript-eslint/strict-type-checked`, zero `any` types.
+* **📦 Native Packfile Engine (Rust + Browser):** Pure-Rust Git `.idx` v2 + `.pack` delta resolver (`OBJ_OFS_DELTA` / `OBJ_REF_DELTA`, 64-bit offsets) and browser HTTP `206` Range packfile client — `sendforge hook`/`export` read 100% packed repos directly with zero source-repo mutation.
 * **🌐 In-Browser Git Engine:**
   * Zlib decompression via streaming / Web APIs.
   * Binary parsing for `commit`, `tree`, `blob`, and annotated `tag` objects with SHA-1 validation.
@@ -37,7 +38,7 @@ Traditional Git forges (GitHub, GitLab, Gitea, SourceHut) rely on dynamic backen
 * **🕵️ In-Browser `git blame`:** Client-side line-by-line ancestry tracking with author avatars, commit diff links, and age heatmaps.
 * **🔗 Line Permalinks:** Clickable line numbers, multi-line range selection (`#L12-L34`), and copy immutable commit SHA permalinks.
 * **📦 Zero-Dependency Archive Generation:** In-browser snapshot `.zip` and `.tar.gz` archive creation directly from Git trees without server CPU.
-* **☁️ Free Global Edge Deployment:** Deployable to **Cloudflare Pages**, AWS S3, GitHub Pages, or any static host for $0.
+* **☁️ Free Global Edge Deployment:** Deployable to **Cloudflare Pages**, AWS S3, GitHub Pages, or any static host for $0, with an **opt-in Tier-1 Edge Write Inbox** (`POST /api/submit/{issue,pr}`, live `GET /api/collab/{issues,pulls}` read overlay, and `sendforge inbox import` Git sync).
 
 ---
 
