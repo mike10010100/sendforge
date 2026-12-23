@@ -37,6 +37,8 @@
     "preact": "$preact",
     "vite": "$vite",
     "eslint": "$eslint",
-    "minimatch": "^11.0.1"
+    "minimatch": "^11.0.1",
+    "css-what": "^8.1.0",
+    "domutils": "^4.1.2"
   }
 }
