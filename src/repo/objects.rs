@@ -1,14 +1,17 @@
 //! Git loose object reading, parsing, and decompression.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use chrono::DateTime;
 use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use sha1::{Digest, Sha1};
 
 use crate::error::{Result, SendforgeError};
+use crate::repo::refs::atomic_write_file;
 
 /// Supported Git object types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -171,6 +174,55 @@ pub fn read_loose_object(repo_path: &Path, sha: &str) -> Result<RawObject> {
     }
 
     Ok(raw)
+}
+
+/// Reads and verifies a Git object from either loose storage (`objects/xx/...`)
+/// or native Git packfiles (`objects/pack/*.{idx,pack}`).
+///
+/// # Errors
+/// Returns `SendforgeError::ObjectNotFound` if the object is absent from both loose
+/// and packed storage, or `SendforgeError::InvalidObject` / `SendforgeError::Decompression`
+/// if the object is corrupted.
+pub fn read_object(repo_path: &Path, sha: &str) -> Result<RawObject> {
+    read_object_with_depth(repo_path, sha, 0)
+}
+
+pub(crate) fn read_object_with_depth(
+    repo_path: &Path,
+    sha: &str,
+    depth: usize,
+) -> Result<RawObject> {
+    match read_loose_object(repo_path, sha) {
+        Ok(raw) => Ok(raw),
+        Err(SendforgeError::ObjectNotFound(_)) => {
+            crate::repo::pack::read_packed_object_with_depth(repo_path, sha, depth)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Compresses and writes a canonical zlib-encoded loose Git object into `<repo>/objects/xx/xxx`.
+///
+/// Returns the canonical 40-character lowercase hex SHA-1 OID. If the object already exists on disk,
+/// skips overwriting (Git objects are content-addressed and immutable).
+///
+/// # Errors
+/// Returns `SendforgeError::Io` if zlib compression or atomic file creation fails.
+pub fn write_loose_object(repo_path: &Path, obj_type: ObjectType, data: &[u8]) -> Result<String> {
+    let sha = compute_object_sha(obj_type, data);
+    let obj_path = repo_path.join("objects").join(&sha[..2]).join(&sha[2..]);
+    if obj_path.is_file() {
+        return Ok(sha);
+    }
+
+    let header = format!("{obj_type} {}\0", data.len());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(header.as_bytes())?;
+    encoder.write_all(data)?;
+    let compressed = encoder.finish()?;
+
+    atomic_write_file(&obj_path, &compressed)?;
+    Ok(sha)
 }
 
 /// Decompresses raw zlib bytes into a `RawObject`.
@@ -496,7 +548,7 @@ pub fn peel_tag(repo_path: &Path, target_sha: &str) -> Result<String> {
     let mut current_sha = target_sha.to_string();
 
     for _ in 0..10 {
-        match read_loose_object(repo_path, &current_sha) {
+        match read_object(repo_path, &current_sha) {
             Ok(raw) => {
                 if raw.object_type == ObjectType::Tag {
                     let parsed_tag = parse_tag(&raw.data)?;
@@ -506,7 +558,6 @@ pub fn peel_tag(repo_path: &Path, target_sha: &str) -> Result<String> {
                 }
             }
             Err(_) => {
-                // If not found loose, it might be in a packfile or already peeled
                 return Ok(current_sha);
             }
         }

@@ -8,7 +8,7 @@ use chrono::Utc;
 use crate::collab::models::{sanitize_id, Author, PullRequest, PullRequestStatus};
 use crate::error::{Result, SendforgeError};
 use crate::repo::load_commit_tree;
-use crate::repo::objects::{parse_commit, read_loose_object, ObjectType};
+use crate::repo::objects::{parse_commit, read_object, ObjectType};
 use crate::repo::refs::{discover_all_refs, read_head, HeadPointer, RefEntry};
 
 /// Extracts numeric identifier from a string (e.g. "1" -> 1, "pr-42" -> 42).
@@ -27,7 +27,7 @@ fn parse_id_number(id_str: &str, fallback_index: usize) -> usize {
 
 /// Attempts to parse PR JSON metadata from a loose Git object.
 fn try_parse_pr_meta_object(repo_path: &Path, meta_sha: &str) -> Option<PullRequest> {
-    let raw = read_loose_object(repo_path, meta_sha).ok()?;
+    let raw = read_object(repo_path, meta_sha).ok()?;
     match raw.object_type {
         ObjectType::Blob => {
             let text = String::from_utf8_lossy(&raw.data);
@@ -41,7 +41,7 @@ fn try_parse_pr_meta_object(repo_path: &Path, meta_sha: &str) -> Option<PullRequ
                         .iter()
                         .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(target))
                     {
-                        if let Ok(blob_raw) = read_loose_object(repo_path, &entry.sha) {
+                        if let Ok(blob_raw) = read_object(repo_path, &entry.sha) {
                             let text = String::from_utf8_lossy(&blob_raw.data);
                             if let Ok(pr) = serde_json::from_str::<PullRequest>(&text) {
                                 return Some(pr);
@@ -64,7 +64,7 @@ fn pr_from_head_commit(
     head_sha: &str,
     default_branch: &str,
 ) -> Result<PullRequest> {
-    let raw = read_loose_object(repo_path, head_sha)?;
+    let raw = read_object(repo_path, head_sha)?;
     if raw.object_type != ObjectType::Commit {
         return Err(SendforgeError::InvalidObject(format!(
             "PR head {head_sha} is not a commit object"

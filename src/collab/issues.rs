@@ -8,7 +8,7 @@ use chrono::Utc;
 use crate::collab::models::{sanitize_id, Author, Issue, IssueStatus};
 use crate::error::{Result, SendforgeError};
 use crate::repo::load_commit_tree;
-use crate::repo::objects::{parse_commit, read_loose_object, ObjectType};
+use crate::repo::objects::{parse_commit, read_object, ObjectType};
 use crate::repo::refs::{discover_all_refs, RefEntry};
 
 fn parse_id_number(id_str: &str, fallback_index: usize) -> usize {
@@ -25,7 +25,7 @@ fn parse_id_number(id_str: &str, fallback_index: usize) -> usize {
 }
 
 fn issue_from_commit(repo_path: &Path, id_str: &str, number: usize, sha: &str) -> Result<Issue> {
-    let raw = read_loose_object(repo_path, sha)?;
+    let raw = read_object(repo_path, sha)?;
     if raw.object_type != ObjectType::Commit {
         return Err(SendforgeError::InvalidObject(format!(
             "Issue ref {sha} is not a commit object"
@@ -103,7 +103,7 @@ pub fn scan_issues(repo_path: &Path, all_refs: &BTreeMap<String, RefEntry>) -> R
 
             let mut issue_opt = None;
 
-            if let Ok(raw) = read_loose_object(repo_path, &entry.sha) {
+            if let Ok(raw) = read_object(repo_path, &entry.sha) {
                 match raw.object_type {
                     ObjectType::Blob => {
                         let text = String::from_utf8_lossy(&raw.data);
@@ -128,9 +128,7 @@ pub fn scan_issues(repo_path: &Path, all_refs: &BTreeMap<String, RefEntry>) -> R
                                         .iter()
                                         .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(target))
                                     {
-                                        if let Ok(blob_raw) =
-                                            read_loose_object(repo_path, &t_entry.sha)
-                                        {
+                                        if let Ok(blob_raw) = read_object(repo_path, &t_entry.sha) {
                                             let text = String::from_utf8_lossy(&blob_raw.data);
                                             if let Ok(mut parsed) =
                                                 serde_json::from_str::<Issue>(&text)

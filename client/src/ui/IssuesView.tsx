@@ -356,6 +356,16 @@ export const IssuesView: FunctionalComponent<IssuesViewProps> = ({
 
                       <span className="issue-number-badge">#{issue.number || issue.id}</span>
 
+                      {issue.source === 'inbox' && (
+                        <span
+                          className="label-badge"
+                          data-testid="inbox-source-badge"
+                          title="Submitted via Edge Write Inbox (pending git sync)"
+                        >
+                          Edge Inbox
+                        </span>
+                      )}
+
                       {issue.labels.map((label) => (
                         <span key={label} className="label-badge">
                           {label}

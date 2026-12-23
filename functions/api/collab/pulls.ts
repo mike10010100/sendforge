@@ -1,0 +1,70 @@
+/**
+ * Cloudflare Pages Functions Read Overlay for Edge-Submitted Pull Requests:
+ * GET /api/collab/pulls?repo=<repo>
+ */
+
+import type { EdgeEnv, PagesFunctionContext } from '../submit/types.js';
+import {
+  buildCorsHeaders,
+  listInboxPulls,
+  resolvePersistentStorage,
+  type StorageBackend,
+  validateRepoName,
+} from '../submit/storage.js';
+
+export async function handleListOverlayPulls(
+  request: Request,
+  env?: EdgeEnv,
+  customStorage?: StorageBackend
+): Promise<Response> {
+  const corsHeaders = buildCorsHeaders(request, env, 'GET, OPTIONS');
+
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: corsHeaders });
+  }
+  if (request.method !== 'GET') {
+    return new Response(JSON.stringify({ error: `Method ${request.method} not allowed` }), {
+      status: 405,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    });
+  }
+
+  const storage = resolvePersistentStorage(env, customStorage);
+  if (!storage) {
+    return new Response(
+      JSON.stringify({ error: 'Edge Write Inbox is not configured.' }),
+      { status: 503, headers: { 'Content-Type': 'application/json', ...corsHeaders } }
+    );
+  }
+
+  const url = new URL(request.url);
+  const repoParam = url.searchParams.get('repo') ?? undefined;
+  const repoValidation = validateRepoName(repoParam);
+  if (!repoValidation.valid) {
+    return new Response(
+      JSON.stringify({ error: repoValidation.error ?? 'Invalid repo parameter' }),
+      { status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders } }
+    );
+  }
+
+  const pulls = await listInboxPulls(storage, repoValidation.normalized);
+  return new Response(JSON.stringify(pulls), {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-cache',
+      ...corsHeaders,
+    },
+  });
+}
+
+export async function onRequestGet(context: PagesFunctionContext): Promise<Response> {
+  return handleListOverlayPulls(context.request, context.env);
+}
+
+export function onRequestOptions(context?: PagesFunctionContext): Response {
+  return new Response(null, {
+    status: 204,
+    headers: buildCorsHeaders(context?.request, context?.env, 'GET, OPTIONS'),
+  });
+}

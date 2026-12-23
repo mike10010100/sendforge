@@ -12,11 +12,13 @@
 )]
 
 use std::env;
+use std::io::Read;
 use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 
+use sendforge::collab::inbox::import_inbox_json;
 use sendforge::export::{export_multi_repository, export_static_site, ExportOptions};
 use sendforge::hook::{handle_post_receive_stdin, run_hook_update};
 use sendforge::repo::{init_bare_repo, InitOptions};
@@ -155,6 +157,34 @@ enum Commands {
         #[arg(long = "frontend-dist")]
         frontend_dist: Option<PathBuf>,
     },
+
+    /// Synchronize submissions from an opt-in Edge Write Inbox into a bare Git repository
+    Inbox {
+        #[command(subcommand)]
+        command: InboxCommands,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum InboxCommands {
+    /// Import an exported Edge Write Inbox JSON bundle into Git refs and loose objects
+    Import {
+        /// Path to the target bare Git repository
+        #[arg(value_name = "REPO_PATH")]
+        repo: PathBuf,
+
+        /// Path to inbox JSON bundle file, or "-" to read from stdin
+        #[arg(value_name = "INPUT")]
+        input: PathBuf,
+
+        /// Overwrite existing issue/PR refs with the same ID
+        #[arg(long)]
+        overwrite: bool,
+
+        /// Skip running post-import static metadata and HTML regeneration
+        #[arg(long = "no-update")]
+        no_update: bool,
+    },
 }
 
 fn resolve_repo_path(repo_arg: Option<PathBuf>) -> anyhow::Result<PathBuf> {
@@ -205,6 +235,37 @@ fn run_export(
     } else {
         anyhow::bail!("Must specify either a repository path or --all <REPOS_DIR>");
     }
+    Ok(())
+}
+
+fn run_inbox_import(
+    repo: &std::path::Path,
+    input: &std::path::Path,
+    overwrite: bool,
+    no_update: bool,
+) -> anyhow::Result<()> {
+    let raw_json = if input.as_os_str() == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("Failed to read inbox JSON bundle from stdin")?;
+        buf
+    } else {
+        std::fs::read_to_string(input)
+            .with_context(|| format!("Failed to read inbox JSON file: {}", input.display()))?
+    };
+
+    let summary = import_inbox_json(repo, &raw_json, overwrite, !no_update)
+        .with_context(|| format!("Failed to import inbox bundle into {}", repo.display()))?;
+
+    eprintln!(
+        "[sendforge inbox] Imported {} issue(s), {} PR(s) ({} head ref(s) linked, {} patch(es) stored, {} skipped)",
+        summary.issues_imported,
+        summary.pulls_imported,
+        summary.head_refs_linked,
+        summary.patch_refs_written,
+        summary.skipped_existing
+    );
     Ok(())
 }
 
@@ -298,6 +359,15 @@ fn main() -> anyhow::Result<()> {
                 format!("Static HTTP server error serving {}", target_dir.display())
             })?;
         }
+
+        Commands::Inbox { command } => match command {
+            InboxCommands::Import {
+                repo,
+                input,
+                overwrite,
+                no_update,
+            } => run_inbox_import(&repo, &input, overwrite, no_update)?,
+        },
     }
 
     Ok(())

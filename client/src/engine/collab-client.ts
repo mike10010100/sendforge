@@ -1,3 +1,4 @@
+import type { EdgeGatewayClient } from './edge-client.js';
 import type { GitRepositoryClient } from './fetcher.js';
 import type { GitOid } from './types.js';
 
@@ -30,6 +31,8 @@ export interface PullRequest {
   readonly updatedAt: number;
   readonly labels: readonly string[];
   readonly comments: readonly Comment[];
+  readonly patch?: string | undefined;
+  readonly source?: 'git' | 'inbox' | undefined;
 }
 
 export interface Issue {
@@ -43,6 +46,7 @@ export interface Issue {
   readonly updatedAt: number;
   readonly labels: readonly string[];
   readonly comments: readonly Comment[];
+  readonly source?: 'git' | 'inbox' | undefined;
 }
 
 export interface ReviewNote {
@@ -87,6 +91,8 @@ interface RawPullRequest {
   readonly updatedAt?: unknown;
   readonly labels?: unknown;
   readonly comments?: unknown;
+  readonly patch?: unknown;
+  readonly source?: unknown;
 }
 
 interface RawIssue {
@@ -102,6 +108,7 @@ interface RawIssue {
   readonly updatedAt?: unknown;
   readonly labels?: unknown;
   readonly comments?: unknown;
+  readonly source?: unknown;
 }
 
 interface RawReviewNote {
@@ -208,6 +215,9 @@ export function normalizePullRequest(raw: unknown): PullRequest | null {
     ? obj.comments.map(normalizeComment)
     : [];
 
+  const patch = typeof obj.patch === 'string' && obj.patch.length > 0 ? obj.patch : undefined;
+  const source = obj.source === 'inbox' ? 'inbox' : obj.source === 'git' ? 'git' : undefined;
+
   return {
     id,
     number: num,
@@ -222,6 +232,8 @@ export function normalizePullRequest(raw: unknown): PullRequest | null {
     updatedAt,
     labels,
     comments,
+    ...(patch !== undefined ? { patch } : {}),
+    ...(source !== undefined ? { source } : {}),
   };
 }
 
@@ -259,6 +271,8 @@ export function normalizeIssue(raw: unknown): Issue | null {
     ? obj.comments.map(normalizeComment)
     : [];
 
+  const source = obj.source === 'inbox' ? 'inbox' : obj.source === 'git' ? 'git' : undefined;
+
   return {
     id,
     number: num,
@@ -270,6 +284,7 @@ export function normalizeIssue(raw: unknown): Issue | null {
     updatedAt,
     labels,
     comments,
+    ...(source !== undefined ? { source } : {}),
   };
 }
 
@@ -472,24 +487,102 @@ export async function loadReviewNotes(
 }
 
 /**
- * Collaboration Client managing cached PRs, issues, and review comments.
+ * Merges static Git issues with opt-in Edge Write Inbox overlay issues.
+ * Static Git items are canonical and take precedence over inbox items sharing the same ID.
+ */
+export function mergeIssuesWithOverlay(
+  staticIssues: readonly Issue[],
+  overlayRaw: readonly unknown[]
+): Issue[] {
+  const seenIds = new Set<string>();
+  const merged: Issue[] = [];
+
+  for (const item of staticIssues) {
+    seenIds.add(item.id);
+    merged.push(item);
+  }
+
+  for (const raw of overlayRaw) {
+    const normalized = normalizeIssue(raw);
+    if (normalized && !seenIds.has(normalized.id)) {
+      seenIds.add(normalized.id);
+      merged.push({ ...normalized, source: normalized.source ?? 'inbox' });
+    }
+  }
+
+  merged.sort((a, b) => (b.number !== a.number ? b.number - a.number : b.createdAt - a.createdAt));
+  return merged;
+}
+
+/**
+ * Merges static Git pull requests with opt-in Edge Write Inbox overlay pull requests.
+ * Static Git items are canonical and take precedence over inbox items sharing the same ID.
+ */
+export function mergePullRequestsWithOverlay(
+  staticPulls: readonly PullRequest[],
+  overlayRaw: readonly unknown[]
+): PullRequest[] {
+  const seenIds = new Set<string>();
+  const merged: PullRequest[] = [];
+
+  for (const item of staticPulls) {
+    seenIds.add(item.id);
+    merged.push(item);
+  }
+
+  for (const raw of overlayRaw) {
+    const normalized = normalizePullRequest(raw);
+    if (normalized && !seenIds.has(normalized.id)) {
+      seenIds.add(normalized.id);
+      merged.push({ ...normalized, source: normalized.source ?? 'inbox' });
+    }
+  }
+
+  merged.sort((a, b) => (b.number !== a.number ? b.number - a.number : b.createdAt - a.createdAt));
+  return merged;
+}
+
+export interface CollabClientOptions {
+  readonly edgeClient?: EdgeGatewayClient | null | undefined;
+  readonly repoName?: string | undefined;
+}
+
+/**
+ * Collaboration Client managing cached PRs, issues, review comments, and optional Edge Inbox read overlay.
  */
 export class CollabClient {
   private readonly baseUrl: string;
+  private edgeClient: EdgeGatewayClient | null;
+  private repoName: string | undefined;
   private pullsCache: PullRequest[] | null = null;
   private issuesCache: Issue[] | null = null;
 
-  constructor(baseUrl = '') {
+  constructor(baseUrl = '', options?: CollabClientOptions) {
     this.baseUrl = baseUrl;
+    this.edgeClient = options?.edgeClient ?? null;
+    this.repoName = options?.repoName;
+  }
+
+  public setEdgeOverlay(edgeClient: EdgeGatewayClient | null, repoName?: string): void {
+    this.edgeClient = edgeClient;
+    this.repoName = repoName;
+    this.pullsCache = null;
+    this.issuesCache = null;
   }
 
   public async getPullRequests(refresh = false): Promise<readonly PullRequest[]> {
     if (this.pullsCache !== null && !refresh) {
       return this.pullsCache;
     }
-    const pulls = await loadPullRequests(this.baseUrl);
-    this.pullsCache = pulls;
-    return pulls;
+    const staticPulls = await loadPullRequests(this.baseUrl);
+    if (this.edgeClient !== null) {
+      const overlay = await this.edgeClient.fetchOverlayPullRequests(this.repoName);
+      const merged = mergePullRequestsWithOverlay(staticPulls, overlay);
+      this.pullsCache = merged;
+      return merged;
+    }
+    this.pullsCache = staticPulls;
+    return staticPulls;
   }
 
   public async getPullRequest(id: string | number): Promise<PullRequest | null> {
@@ -503,9 +596,15 @@ export class CollabClient {
     if (this.issuesCache !== null && !refresh) {
       return this.issuesCache;
     }
-    const issues = await loadIssues(this.baseUrl);
-    this.issuesCache = issues;
-    return issues;
+    const staticIssues = await loadIssues(this.baseUrl);
+    if (this.edgeClient !== null) {
+      const overlay = await this.edgeClient.fetchOverlayIssues(this.repoName);
+      const merged = mergeIssuesWithOverlay(staticIssues, overlay);
+      this.issuesCache = merged;
+      return merged;
+    }
+    this.issuesCache = staticIssues;
+    return staticIssues;
   }
 
   public async getIssue(id: string | number): Promise<Issue | null> {

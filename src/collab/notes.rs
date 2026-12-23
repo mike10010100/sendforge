@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::collab::models::{Author, ReviewNote};
 use crate::error::Result;
 use crate::repo::load_commit_tree;
-use crate::repo::objects::{parse_commit, read_loose_object, ObjectType};
+use crate::repo::objects::{parse_commit, read_object, ObjectType};
 use crate::repo::refs::{discover_all_refs, RefEntry};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -65,7 +65,7 @@ fn collect_notes_from_tree(
         let full_name = format!("{sha_prefix}{}", entry.name);
         if entry.is_dir {
             collect_notes_from_tree(repo_path, &entry.sha, &full_name, notes)?;
-        } else if let Ok(raw) = read_loose_object(repo_path, &entry.sha) {
+        } else if let Ok(raw) = read_object(repo_path, &entry.sha) {
             let text = String::from_utf8_lossy(&raw.data);
             parse_note_payload(&text, &full_name, notes);
         }
@@ -86,7 +86,7 @@ pub fn scan_review_notes(
 
     for (ref_name, entry) in all_refs {
         if ref_name == "refs/notes/reviews" || ref_name.starts_with("refs/notes/") {
-            if let Ok(raw) = read_loose_object(repo_path, &entry.sha) {
+            if let Ok(raw) = read_object(repo_path, &entry.sha) {
                 match raw.object_type {
                     ObjectType::Commit => {
                         if let Ok(commit) = parse_commit(&entry.sha, &raw.data) {

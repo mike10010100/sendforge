@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { FunctionalComponent } from 'preact';
 import type { GitRepositoryClient } from '../engine/fetcher.js';
 import type { RepoBranch } from '../engine/types.js';
-import type { PullRequest } from '../engine/collab-client.js';
+import { normalizePullRequest, type PullRequest } from '../engine/collab-client.js';
+import type { EdgeGatewayClient } from '../engine/edge-client.js';
 import type { CommitSummary } from '../engine/dag.js';
 import { findMergeBase, getCommitHistoryRange } from '../engine/dag.js';
 import { computeTreeFullDiff } from '../worker/diff-algo.js';
@@ -43,6 +44,8 @@ export interface NewPRModalProps {
   readonly existingPulls?: readonly PullRequest[] | undefined;
   /** Optional callback fired when a PR is created or exported */
   readonly onPullCreated?: ((pull: PullRequest) => void) | undefined;
+  /** Optional opt-in Edge Write Inbox client (null/undefined keeps pure-static mode) */
+  readonly edgeClient?: EdgeGatewayClient | null | undefined;
 }
 
 export interface PRDraft {
@@ -139,6 +142,7 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
   repoName,
   existingPulls = [],
   onPullCreated,
+  edgeClient = null,
 }) => {
   const nextNumber = useMemo(() => {
     let maxNum = 0;
@@ -185,6 +189,9 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
 
   const [copiedCommand, setCopiedCommand] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [authToken, setAuthToken] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [edgeNotice, setEdgeNotice] = useState<string | null>(null);
 
   const modalContentRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
@@ -222,6 +229,8 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
     }
 
     setValidationError(null);
+    setEdgeNotice(null);
+    setIsSubmitting(false);
     setCopiedCommand(false);
     setTimeout(() => {
       titleInputRef.current?.focus();
@@ -499,12 +508,61 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
     triggerDownload(`pr-${cleanId}.json`, dataBytes, 'application/json');
   };
 
+  const submitToEdgeInbox = async (localPR: PullRequest) => {
+    if (!edgeClient) return;
+    setIsSubmitting(true);
+    try {
+      const trimmedToken = authToken.trim();
+      const validHeadCommit = /^[0-9a-f]{40}$/i.test(localPR.headCommit)
+        ? localPR.headCommit
+        : undefined;
+      const result = await edgeClient.submitPullRequestWithFallback({
+        ...(repoName ? { repo: repoName } : {}),
+        title: localPR.title,
+        description: localPR.description,
+        author: localPR.author,
+        targetBranch: localPR.targetBranch,
+        sourceBranch: localPR.sourceBranch,
+        ...(validHeadCommit ? { headCommit: validHeadCommit } : {}),
+        labels: localPR.labels,
+        customId: localPR.id,
+        ...(trimmedToken ? { authToken: trimmedToken } : {}),
+      });
+
+      if (result.success) {
+        const persisted = (result.data ? normalizePullRequest(result.data) : null) ?? {
+          ...localPR,
+          source: 'inbox' as const,
+        };
+        removeDraftFromStorage(repoName);
+        onPullCreated?.(persisted);
+        onClose();
+        return;
+      }
+
+      if (result.fallbackUsed) {
+        setEdgeNotice(
+          result.error
+            ? `Edge Inbox unavailable (${result.error}). Draft saved offline — use the Git push command below.`
+            : 'Edge Inbox unavailable. Draft saved offline — use the Git push command below.'
+        );
+        return;
+      }
+
+      setValidationError(result.error ?? 'Edge Inbox rejected this pull request.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleSubmit = () => {
+    if (isSubmitting) return;
     if (!title.trim()) {
       setValidationError('Title is required.');
       return;
     }
     setValidationError(null);
+    setEdgeNotice(null);
 
     const now = Math.floor(Date.now() / 1000);
     const newPR: PullRequest = {
@@ -525,6 +583,11 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
       labels: selectedLabels,
       comments: [],
     };
+
+    if (edgeClient) {
+      void submitToEdgeInbox(newPR);
+      return;
+    }
 
     removeDraftFromStorage(repoName);
     onPullCreated?.(newPR);
@@ -609,6 +672,24 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
             }}
           >
             ⚠️ {validationError}
+          </div>
+        )}
+
+        {/* Edge Offline Fallback Notice */}
+        {edgeNotice && (
+          <div
+            data-testid="pr-edge-fallback-notice"
+            style={{
+              backgroundColor: 'rgba(210, 153, 34, 0.15)',
+              border: '1px solid rgba(210, 153, 34, 0.45)',
+              color: '#d29922',
+              padding: '8px 12px',
+              borderRadius: 'var(--radius-md)',
+              fontSize: '13px',
+              marginBottom: '16px',
+            }}
+          >
+            📡 {edgeNotice}
           </div>
         )}
 
@@ -1028,6 +1109,26 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
           </div>
         )}
 
+        {/* Optional Edge Inbox Bearer Token (in-memory only) */}
+        {edgeClient && (
+          <div style={{ marginBottom: '16px' }}>
+            <label style={{ display: 'block', fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '4px' }}>
+              Edge Inbox Bearer Token (optional — kept in memory only)
+            </label>
+            <input
+              type="password"
+              autoComplete="off"
+              className="finder-input"
+              placeholder="Paste write token if required by this forge..."
+              value={authToken}
+              onInput={(e) => {
+                setAuthToken(e.currentTarget.value);
+              }}
+              data-testid="pr-edge-token-input"
+            />
+          </div>
+        )}
+
         {/* Git Push Command Generator Card */}
         <div
           className="box"
@@ -1118,10 +1219,15 @@ export const NewPRModal: FunctionalComponent<NewPRModalProps> = ({
             <button
               type="button"
               className="btn btn-sm btn-primary"
+              disabled={isSubmitting}
               onClick={handleSubmit}
               data-testid="submit-pr-btn"
             >
-              Create Pull Request (Cmd+↵)
+              {isSubmitting
+                ? 'Submitting...'
+                : edgeClient
+                ? 'Submit to Edge Inbox (Cmd+↵)'
+                : 'Create Pull Request (Cmd+↵)'}
             </button>
           </div>
         </div>

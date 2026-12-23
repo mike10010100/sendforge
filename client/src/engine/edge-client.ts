@@ -20,6 +20,7 @@ export interface EdgeClientConfig {
   readonly fetchFn?: typeof fetch | undefined;
   readonly timeoutMs?: number | undefined;
   readonly storage?: Storage | undefined;
+  readonly authToken?: string | undefined;
 }
 
 export interface IssueSubmitOptions {
@@ -29,6 +30,8 @@ export interface IssueSubmitOptions {
   readonly author?: string | AuthorInput | undefined;
   readonly labels?: readonly string[] | undefined;
   readonly customId?: string | number | undefined;
+  readonly authToken?: string | undefined;
+  readonly turnstileToken?: string | undefined;
 }
 
 export interface PRSubmitOptions {
@@ -42,6 +45,8 @@ export interface PRSubmitOptions {
   readonly patch?: string | undefined;
   readonly labels?: readonly string[] | undefined;
   readonly customId?: string | number | undefined;
+  readonly authToken?: string | undefined;
+  readonly turnstileToken?: string | undefined;
 }
 
 export interface LocalGitCommands {
@@ -53,7 +58,9 @@ export interface LocalGitCommands {
 
 export interface EdgeSubmitResult<T> {
   readonly success: boolean;
+  readonly status?: number | undefined;
   readonly data?: T | undefined;
+  readonly inboxId?: string | undefined;
   readonly ref?: string | undefined;
   readonly metaRef?: string | undefined;
   readonly oid?: string | undefined;
@@ -124,11 +131,16 @@ export class EdgeGatewayClient {
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
   private readonly storage: Storage;
+  private readonly authToken: string | undefined;
 
   constructor(config: EdgeClientConfig = {}) {
     this.baseUrl = (config.baseUrl ?? '').replace(/\/+$/, '');
-    this.fetchFn = config.fetchFn ?? globalThis.fetch;
+    this.fetchFn =
+      config.fetchFn ??
+      ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
     this.timeoutMs = config.timeoutMs ?? 10000;
+    const trimmedAuth = config.authToken?.trim();
+    this.authToken = trimmedAuth !== undefined && trimmedAuth.length > 0 ? trimmedAuth : undefined;
 
     if (config.storage !== undefined) {
       this.storage = config.storage;
@@ -147,6 +159,84 @@ export class EdgeGatewayClient {
     }
   }
 
+  private buildJsonHeaders(overrideToken?: string): Record<string, string> {
+    const trimmedOverride = overrideToken?.trim();
+    const token =
+      trimmedOverride !== undefined && trimmedOverride.length > 0
+        ? trimmedOverride
+        : this.authToken;
+    return {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+  }
+
+  /**
+   * Fetches pending inbox-submitted issues from the opt-in Edge Read Overlay.
+   * Returns an empty list gracefully when the overlay is disabled, unreachable, or returns non-2xx.
+   */
+  public async fetchOverlayIssues(repo?: string): Promise<readonly IssueRecord[]> {
+    const query = repo?.trim() ? `?repo=${encodeURIComponent(repo.trim())}` : '';
+    const url = `${this.baseUrl}/api/collab/issues${query}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, this.timeoutMs);
+
+    try {
+      const res = await this.fetchFn(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return [];
+      }
+      const parsed: unknown = await res.json();
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed as IssueRecord[];
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Fetches pending inbox-submitted pull requests from the opt-in Edge Read Overlay.
+   * Returns an empty list gracefully when the overlay is disabled, unreachable, or returns non-2xx.
+   */
+  public async fetchOverlayPullRequests(repo?: string): Promise<readonly PullRequestRecord[]> {
+    const query = repo?.trim() ? `?repo=${encodeURIComponent(repo.trim())}` : '';
+    const url = `${this.baseUrl}/api/collab/pulls${query}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, this.timeoutMs);
+
+    try {
+      const res = await this.fetchFn(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return [];
+      }
+      const parsed: unknown = await res.json();
+      if (!Array.isArray(parsed)) {
+        return [];
+      }
+      return parsed as PullRequestRecord[];
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /**
    * Submits an issue to the edge gateway.
    */
@@ -159,6 +249,7 @@ export class EdgeGatewayClient {
       ...(options.author !== undefined && { author: options.author }),
       ...(options.labels !== undefined && { labels: options.labels }),
       ...(options.customId !== undefined && { custom_id: options.customId }),
+      ...(options.turnstileToken !== undefined && { cf_turnstile_token: options.turnstileToken }),
     };
 
     try {
@@ -169,7 +260,7 @@ export class EdgeGatewayClient {
 
       const res = await this.fetchFn(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.buildJsonHeaders(options.authToken),
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
@@ -183,6 +274,7 @@ export class EdgeGatewayClient {
       } catch {
         return {
           success: false,
+          status: res.status,
           fallbackUsed: false,
           error: `Edge server returned invalid JSON response (status ${res.status.toString()})`,
         };
@@ -191,7 +283,9 @@ export class EdgeGatewayClient {
       if (res.ok && data.success && data.issue) {
         return {
           success: true,
+          status: res.status,
           data: data.issue,
+          inboxId: data.inbox_id,
           ref: data.ref,
           oid: data.oid,
           fallbackUsed: false,
@@ -200,6 +294,7 @@ export class EdgeGatewayClient {
 
       return {
         success: false,
+        status: res.status,
         fallbackUsed: false,
         error: data.error ?? `Edge submission failed with status ${res.status.toString()}`,
       };
@@ -229,6 +324,7 @@ export class EdgeGatewayClient {
       ...(options.patch !== undefined && { patch: options.patch }),
       ...(options.labels !== undefined && { labels: options.labels }),
       ...(options.customId !== undefined && { custom_id: options.customId }),
+      ...(options.turnstileToken !== undefined && { cf_turnstile_token: options.turnstileToken }),
     };
 
     try {
@@ -239,7 +335,7 @@ export class EdgeGatewayClient {
 
       const res = await this.fetchFn(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.buildJsonHeaders(options.authToken),
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
@@ -253,6 +349,7 @@ export class EdgeGatewayClient {
       } catch {
         return {
           success: false,
+          status: res.status,
           fallbackUsed: false,
           error: `Edge server returned invalid JSON response (status ${res.status.toString()})`,
         };
@@ -261,7 +358,9 @@ export class EdgeGatewayClient {
       if (res.ok && data.success && data.pull) {
         return {
           success: true,
+          status: res.status,
           data: data.pull,
+          inboxId: data.inbox_id,
           ref: data.ref,
           metaRef: data.meta_ref,
           oid: data.oid,
@@ -271,6 +370,7 @@ export class EdgeGatewayClient {
 
       return {
         success: false,
+        status: res.status,
         fallbackUsed: false,
         error: data.error ?? `Edge submission failed with status ${res.status.toString()}`,
       };
@@ -425,8 +525,9 @@ export class EdgeGatewayClient {
   }
 
   /**
-   * Submits an issue with resilient fallback: if the edge is offline or returns a network error,
+   * Submits an issue with resilient fallback: if the edge is offline or unavailable (network error / 5xx),
    * stores the draft to offline storage and generates local Git push commands.
+   * Client rejections (400/401/403/409/429) are returned directly so users see auth/conflict errors.
    */
   public async submitIssueWithFallback(options: IssueSubmitOptions): Promise<EdgeSubmitResult<IssueRecord>> {
     const result = await this.submitIssue(options);
@@ -434,13 +535,26 @@ export class EdgeGatewayClient {
       return result;
     }
 
-    // Fallback: save to offline draft and generate local git commands
+    if (result.status !== undefined && result.status >= 400 && result.status < 500) {
+      return result;
+    }
+
+    // Fallback: save to offline draft (never persist auth tokens) and generate local git commands
     const repo = options.repo ?? '';
-    this.saveOfflineIssueDraft(repo, options);
-    const localCommands = this.generateLocalIssueCommands(options);
+    const draftOptions: IssueSubmitOptions = {
+      ...(options.repo !== undefined ? { repo: options.repo } : {}),
+      title: options.title,
+      ...(options.description !== undefined ? { description: options.description } : {}),
+      ...(options.author !== undefined ? { author: options.author } : {}),
+      ...(options.labels !== undefined ? { labels: options.labels } : {}),
+      ...(options.customId !== undefined ? { customId: options.customId } : {}),
+    };
+    this.saveOfflineIssueDraft(repo, draftOptions);
+    const localCommands = this.generateLocalIssueCommands(draftOptions);
 
     return {
       success: false,
+      status: result.status,
       fallbackUsed: true,
       offlineStored: true,
       localCommands,
@@ -449,8 +563,9 @@ export class EdgeGatewayClient {
   }
 
   /**
-   * Submits a PR with resilient fallback: if the edge is offline or returns a network error,
+   * Submits a PR with resilient fallback: if the edge is offline or unavailable (network error / 5xx),
    * stores the draft to offline storage and generates local Git push commands.
+   * Client rejections (400/401/403/409/429) are returned directly so users see auth/conflict errors.
    */
   public async submitPullRequestWithFallback(options: PRSubmitOptions): Promise<EdgeSubmitResult<PullRequestRecord>> {
     const result = await this.submitPullRequest(options);
@@ -458,13 +573,30 @@ export class EdgeGatewayClient {
       return result;
     }
 
-    // Fallback: save to offline draft and generate local git commands
+    if (result.status !== undefined && result.status >= 400 && result.status < 500) {
+      return result;
+    }
+
+    // Fallback: save to offline draft (never persist auth tokens) and generate local git commands
     const repo = options.repo ?? '';
-    this.saveOfflinePRDraft(repo, options);
-    const localCommands = this.generateLocalPRCommands(options);
+    const draftOptions: PRSubmitOptions = {
+      ...(options.repo !== undefined ? { repo: options.repo } : {}),
+      title: options.title,
+      ...(options.description !== undefined ? { description: options.description } : {}),
+      ...(options.author !== undefined ? { author: options.author } : {}),
+      ...(options.targetBranch !== undefined ? { targetBranch: options.targetBranch } : {}),
+      sourceBranch: options.sourceBranch,
+      ...(options.headCommit !== undefined ? { headCommit: options.headCommit } : {}),
+      ...(options.patch !== undefined ? { patch: options.patch } : {}),
+      ...(options.labels !== undefined ? { labels: options.labels } : {}),
+      ...(options.customId !== undefined ? { customId: options.customId } : {}),
+    };
+    this.saveOfflinePRDraft(repo, draftOptions);
+    const localCommands = this.generateLocalPRCommands(draftOptions);
 
     return {
       success: false,
+      status: result.status,
       fallbackUsed: true,
       offlineStored: true,
       localCommands,

@@ -1,0 +1,27 @@
+# Optional Cloudflare Pages configuration for enabling Sendforge's Tier-1 Edge Write Inbox.
+# Copy to `wrangler.toml` (or configure bindings/secrets in the Cloudflare Pages dashboard).
+# Without these bindings, Sendforge operates in pure-static Tier-0 mode and `/api/submit/*` fails closed (HTTP 503).
+
+name = "sendforge"
+compatibility_date = "2026-08-01"
+pages_build_output_dir = "./public-dist"
+
+# Bind either an R2 bucket (recommended) OR a KV namespace for persistent inbox storage:
+# [[r2_buckets]]
+# binding = "STORAGE_BUCKET"
+# bucket_name = "sendforge-inbox"
+
+# [[kv_namespaces]]
+# binding = "STORAGE_KV"
+# id = "YOUR_KV_NAMESPACE_ID"
+
+[vars]
+# Optional per-IP rate limit (submissions per minute):
+SENDFORGE_RATE_LIMIT_PER_MIN = "20"
+# Optional comma-separated CORS allowlist (defaults to "*" if unset):
+# SENDFORGE_ALLOWED_ORIGINS = "https://git.example.com"
+# Set secrets via `wrangler pages secret put`:
+#   SENDFORGE_WRITE_TOKEN        (required for authenticated writes and `/api/inbox/export`)
+#   TURNSTILE_SECRET_KEY         (optional: enables bot-protected public submissions without sharing a bearer token)
+# Or explicitly opt into unauthenticated demo writes:
+#   SENDFORGE_ALLOW_UNAUTHENTICATED_WRITES = "true"

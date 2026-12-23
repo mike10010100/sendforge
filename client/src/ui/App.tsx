@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
 import type { FunctionalComponent } from 'preact';
 import { GitRepositoryClient, type TreeFileItem } from '../engine/fetcher.js';
-import { CollabClient, type Issue, type PullRequest } from '../engine/collab-client.js';
+import {
+  CollabClient,
+  mergeIssuesWithOverlay,
+  mergePullRequestsWithOverlay,
+  type Issue,
+  type PullRequest,
+} from '../engine/collab-client.js';
+import { EdgeGatewayClient } from '../engine/edge-client.js';
 import type {
   GitBlobObject,
   GitCommitObject,
@@ -30,6 +37,7 @@ import { useEventListener, useStableCallback } from './hooks/useLifecycle.js';
 export interface AppProps {
   readonly baseUrl?: string;
   readonly hubUrl?: string;
+  readonly edgeUrl?: string;
 }
 
 function detectHubUrl(explicitHubUrl?: string): string | null {
@@ -41,6 +49,22 @@ function detectHubUrl(explicitHubUrl?: string): string | null {
     const content = metaEl?.getAttribute('content')?.trim();
     if (content) {
       return content;
+    }
+  }
+  return null;
+}
+
+function detectEdgeUrl(explicitEdgeUrl?: string): string | null {
+  if (explicitEdgeUrl !== undefined) {
+    const trimmed = explicitEdgeUrl.trim();
+    if (!trimmed) return null;
+    return trimmed === '/' || trimmed === 'same-origin' ? '' : trimmed;
+  }
+  if (typeof document !== 'undefined') {
+    const metaEl = document.querySelector('meta[name="sendforge-edge-url"]');
+    if (metaEl) {
+      const content = metaEl.getAttribute('content')?.trim() ?? '';
+      return content === '/' || content === 'same-origin' ? '' : content;
     }
   }
   return null;
@@ -68,9 +92,13 @@ function deriveCloneUrl(meta: RepoMeta | null, baseUrl?: string): string {
   return `https://sendforge.local/${repoName}.git`;
 }
 
-export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl }) => {
+export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl, edgeUrl }) => {
   const [client] = useState(() => new GitRepositoryClient(baseUrl));
   const [collabClient] = useState(() => new CollabClient(baseUrl));
+  const [edgeClient] = useState<EdgeGatewayClient | null>(() => {
+    const detected = detectEdgeUrl(edgeUrl);
+    return detected !== null ? new EdgeGatewayClient({ baseUrl: detected }) : null;
+  });
   const [meta, setMeta] = useState<RepoMeta | null>(null);
   const resolvedHubUrl = detectHubUrl(hubUrl);
 
@@ -334,6 +362,7 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl }) => 
   // Load initial repository metadata & collaboration catalogs ONCE per client/baseUrl
   useEffect(() => {
     let isMounted = true;
+    const checkMounted = (): boolean => isMounted;
     const initMeta = async () => {
       try {
         setLoading(true);
@@ -362,15 +391,28 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl }) => 
           }
         }
 
-        if (!isMounted) return;
+        if (!checkMounted()) return;
 
         if (loadedIndex) {
           setForgeIndex(loadedIndex);
           document.title = `${loadedIndex.title || 'Sendforge Hub'} — Portfolio`;
         } else if (repoMeta) {
+          let finalPulls: readonly PullRequest[] = loadedPulls;
+          let finalIssues: readonly Issue[] = loadedIssues;
+
+          if (edgeClient !== null) {
+            const [overlayPulls, overlayIssues] = await Promise.all([
+              edgeClient.fetchOverlayPullRequests(repoMeta.name),
+              edgeClient.fetchOverlayIssues(repoMeta.name),
+            ]);
+            if (!checkMounted()) return;
+            finalPulls = mergePullRequestsWithOverlay(loadedPulls, overlayPulls);
+            finalIssues = mergeIssuesWithOverlay(loadedIssues, overlayIssues);
+          }
+
           setMeta(repoMeta);
-          setPulls(loadedPulls);
-          setIssues(loadedIssues);
+          setPulls(finalPulls);
+          setIssues(finalIssues);
           const defaultRef = repoMeta.default_branch || 'main';
           setCurrentRef(defaultRef);
 
@@ -413,7 +455,7 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl }) => 
     return () => {
       isMounted = false;
     };
-  }, [baseUrl, client, collabClient, loadRefState, stableApplyRoute]);
+  }, [baseUrl, client, collabClient, edgeClient, loadRefState, stableApplyRoute]);
 
   const handleHashChange = useStableCallback(() => {
     if (typeof window !== 'undefined') {
@@ -544,10 +586,14 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl }) => 
     : null;
 
   // Counts for top navbar badges
-  const openIssuesCount =
-    meta?.stats.open_issue_count ?? issues.filter((i) => i.status === 'open').length;
-  const openPullsCount =
-    meta?.stats.open_pull_count ?? pulls.filter((p) => p.status === 'open').length;
+  const openIssuesCount = Math.max(
+    meta?.stats.open_issue_count ?? 0,
+    issues.filter((i) => i.status === 'open').length
+  );
+  const openPullsCount = Math.max(
+    meta?.stats.open_pull_count ?? 0,
+    pulls.filter((p) => p.status === 'open').length
+  );
   const commitsCount = meta?.stats.commit_count ?? commitHistory.length;
 
   if (forgeIndex && !meta) {
@@ -978,8 +1024,9 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl }) => 
         }}
         repoName={meta?.name}
         existingIssues={issues}
+        edgeClient={edgeClient}
         onIssueCreated={(newIssue) => {
-          setIssues((prev) => [newIssue, ...prev]);
+          setIssues((prev) => [newIssue, ...prev.filter((i) => i.id !== newIssue.id)]);
           setIsNewIssueOpen(false);
           window.location.hash = `#/issues/${newIssue.id}`;
         }}
@@ -995,8 +1042,9 @@ export const App: FunctionalComponent<AppProps> = ({ baseUrl = '', hubUrl }) => 
         defaultBranch={meta?.default_branch ?? 'main'}
         repoName={meta?.name}
         existingPulls={pulls}
+        edgeClient={edgeClient}
         onPullCreated={(newPR) => {
-          setPulls((prev) => [newPR, ...prev]);
+          setPulls((prev) => [newPR, ...prev.filter((p) => p.id !== newPR.id)]);
           setIsNewPROpen(false);
           window.location.hash = `#/pulls/${newPR.id}`;
         }}

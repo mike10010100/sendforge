@@ -8,7 +8,7 @@ use chrono::Utc;
 
 use crate::error::Result;
 use crate::repo::objects::{
-    parse_commit, parse_tag, read_loose_object, CommitObject, CommitSignature, ObjectType,
+    parse_commit, parse_tag, read_object, CommitObject, CommitSignature, ObjectType,
 };
 use crate::repo::refs::{discover_all_refs, read_head, HeadPointer, RefEntry};
 use crate::repo::{
@@ -175,7 +175,7 @@ fn collect_branches(
             let is_default = branch_name == default_branch;
             let mut latest_commit_date = None;
 
-            if let Ok(raw) = read_loose_object(repo_path, &entry.sha) {
+            if let Ok(raw) = read_object(repo_path, &entry.sha) {
                 if raw.object_type == ObjectType::Commit {
                     if let Ok(commit) = parse_commit(&entry.sha, &raw.data) {
                         latest_commit_date = Some(commit.author.date);
@@ -202,7 +202,7 @@ fn collect_tags(repo_path: &Path, all_refs: &BTreeMap<String, RefEntry>) -> Vec<
             let mut tagger = None;
             let mut message = None;
 
-            if let Ok(raw) = read_loose_object(repo_path, &entry.sha) {
+            if let Ok(raw) = read_object(repo_path, &entry.sha) {
                 if raw.object_type == ObjectType::Tag {
                     is_annotated = true;
                     if let Ok(parsed_tag) = parse_tag(&raw.data) {
@@ -251,7 +251,7 @@ fn resolve_default_branch_details(
         return details;
     };
 
-    if let Ok(raw) = read_loose_object(repo_path, sha) {
+    if let Ok(raw) = read_object(repo_path, sha) {
         if raw.object_type == ObjectType::Commit {
             if let Ok(commit) = parse_commit(sha, &raw.data) {
                 if let Ok(tree_entries) = load_commit_tree(repo_path, &commit.tree) {

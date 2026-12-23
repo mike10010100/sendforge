@@ -1,5 +1,6 @@
 /**
- * Type definitions for Sendforge Serverless Edge Write Gateway (Cloudflare Pages Functions).
+ * Type definitions for Sendforge Opt-In Serverless Edge Write Inbox & Read Overlay
+ * (Cloudflare Pages Functions).
  */
 
 export interface AuthorInput {
@@ -20,6 +21,7 @@ export interface IssueSubmitPayload {
   readonly labels?: readonly string[] | undefined;
   readonly custom_id?: string | number | undefined;
   readonly id?: string | number | undefined;
+  readonly cf_turnstile_token?: string | undefined;
 }
 
 export interface IssueRecord {
@@ -33,11 +35,13 @@ export interface IssueRecord {
   readonly updated_at: number;
   readonly labels: readonly string[];
   readonly comments: readonly unknown[];
+  readonly source?: 'git' | 'inbox' | undefined;
 }
 
 export interface IssueSubmitResponse {
   readonly success: boolean;
   readonly issue?: IssueRecord | undefined;
+  readonly inbox_id?: string | undefined;
   readonly ref?: string | undefined;
   readonly oid?: string | undefined;
   readonly error?: string | undefined;
@@ -58,6 +62,7 @@ export interface PRSubmitPayload {
   readonly labels?: readonly string[] | undefined;
   readonly custom_id?: string | number | undefined;
   readonly id?: string | number | undefined;
+  readonly cf_turnstile_token?: string | undefined;
 }
 
 export interface PullRequestRecord {
@@ -74,15 +79,37 @@ export interface PullRequestRecord {
   readonly updated_at: number;
   readonly labels: readonly string[];
   readonly comments: readonly unknown[];
+  readonly patch?: string | undefined;
+  readonly source?: 'git' | 'inbox' | undefined;
 }
 
 export interface PRSubmitResponse {
   readonly success: boolean;
   readonly pull?: PullRequestRecord | undefined;
+  readonly inbox_id?: string | undefined;
   readonly ref?: string | undefined;
   readonly meta_ref?: string | undefined;
   readonly oid?: string | undefined;
   readonly error?: string | undefined;
+}
+
+export interface InboxItem {
+  readonly inbox_id: string;
+  readonly kind: 'issue' | 'pr';
+  readonly repo: string;
+  readonly submitted_at: number;
+  readonly status: 'pending' | 'imported';
+  readonly oid: string;
+  readonly issue?: IssueRecord | undefined;
+  readonly pull?: PullRequestRecord | undefined;
+  readonly patch?: string | undefined;
+}
+
+export interface InboxExportBundle {
+  readonly version: 1;
+  readonly exported_at: string;
+  readonly repo: string;
+  readonly items: readonly InboxItem[];
 }
 
 export interface R2ObjectLike {
@@ -133,6 +160,16 @@ export interface KVNamespaceLike {
 export interface EdgeEnv {
   readonly STORAGE_BUCKET?: R2BucketLike | undefined;
   readonly STORAGE_KV?: KVNamespaceLike | undefined;
+  /** Shared bearer token required for write submissions (and always required for maintainer inbox export). */
+  readonly SENDFORGE_WRITE_TOKEN?: string | undefined;
+  /** Explicit opt-in ("true") to accept unauthenticated public inbox writes (disabled by default). */
+  readonly SENDFORGE_ALLOW_UNAUTHENTICATED_WRITES?: string | undefined;
+  /** Optional Cloudflare Turnstile secret key for bot-protected public writes. */
+  readonly TURNSTILE_SECRET_KEY?: string | undefined;
+  /** Optional per-minute per-client write rate limit (positive integer string). */
+  readonly SENDFORGE_RATE_LIMIT_PER_MIN?: string | undefined;
+  /** Optional comma-separated list of allowed CORS origins. */
+  readonly SENDFORGE_ALLOWED_ORIGINS?: string | undefined;
   readonly [key: string]: unknown;
 }
 

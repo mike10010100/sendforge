@@ -44,7 +44,26 @@ Whenever you push to `main`, the workflow:
 * `CLOUDFLARE_API_TOKEN`: A Cloudflare API token with Pages edit permissions.
 * `CLOUDFLARE_ACCOUNT_ID`: Your Cloudflare Account ID.
 
-### C. Other Static Hosts (AWS S3 / Netlify / GitHub Pages)
+### C. Optional Tier-1 Edge Write Inbox (Cloudflare Pages Functions + R2/KV)
+
+By default, Sendforge operates in **pure-static Tier-0 mode** (zero dynamic backend, zero `/api/*` requests, and `/api/submit/*` fails closed with HTTP `503`).
+
+To accept browser-submitted issues and pull requests directly from your Cloudflare Pages deployment:
+
+1. Copy [`wrangler.toml.example`](wrangler.toml.example) and bind a persistent `STORAGE_BUCKET` (R2, recommended) or `STORAGE_KV` namespace in Cloudflare Pages.
+2. Configure authentication via `wrangler pages secret put`:
+   * `SENDFORGE_WRITE_TOKEN` — required Bearer token for authenticated writes and maintainer exports (`/api/inbox/export`), **or**
+   * `TURNSTILE_SECRET_KEY` — bot-protected public submissions via Cloudflare Turnstile (optional `SENDFORGE_RATE_LIMIT_PER_MIN` + `SENDFORGE_ALLOWED_ORIGINS`).
+3. Opt your static frontend into the live read overlay and edge submission modals by adding `<meta name="sendforge-edge-url" content="same-origin">` (or your Functions origin URL) to `<head>`.
+4. Periodically sync pending inbox submissions cleanly into your canonical Git repository and re-export:
+   ```bash
+   curl -fsSL -H "Authorization: Bearer $SENDFORGE_WRITE_TOKEN" \
+     "https://your-forge.pages.dev/api/inbox/export?repo=my-repo" \
+     | sendforge inbox import /path/to/my-repo.git -
+   ```
+   `sendforge inbox import` writes canonical zlib-compressed loose Git blobs, links `refs/pull/<id>/head` **only** when `head_commit` resolves to a verified commit object in the repository, stores patch-only PR diffs under `refs/pull/<id>/patch`, and refreshes `meta.json` + Zero-JS HTML automatically.
+
+### D. Other Static Hosts (AWS S3 / Netlify / GitHub Pages)
 
 * **AWS S3 + CloudFront:**
   ```bash
