@@ -750,6 +750,11 @@ export async function computeTreeDiff(
   return results;
 }
 
+export type BatchDiffRunner = (
+  items: readonly DiffBatchItemInput[],
+  options?: { readonly contextLines?: number | undefined }
+) => Promise<readonly FileDiff[]>;
+
 /**
  * Computes full unified and split diffs for all changed files between two commits.
  */
@@ -757,7 +762,10 @@ export async function computeTreeFullDiff(
   client: GitRepositoryClient,
   baseCommitSha: string | null,
   headCommitSha: string | null,
-  options?: { readonly contextLines?: number | undefined }
+  options?: {
+    readonly contextLines?: number | undefined;
+    readonly computeBatch?: BatchDiffRunner | undefined;
+  }
 ): Promise<readonly FileDiff[]> {
   const summaries = await computeTreeDiff(client, baseCommitSha, headCommitSha);
   if (summaries.length === 0) {
@@ -882,25 +890,29 @@ export async function computeTreeFullDiff(
   }
 
   if (batchItems.length > 0) {
-    const computedDiffs = batchItems.map((item) => {
-      const fd = computeFileDiff(
-        item.oldPath,
-        item.newPath,
-        item.oldContent,
-        item.newContent,
-        item.contextLines ?? options?.contextLines ?? 3,
-        item.isBinary ?? false
-      );
-      return {
-        ...fd,
-        ...(item.status !== undefined ? { status: item.status } : {}),
-        ...(item.oldOid !== undefined ? { oldOid: item.oldOid } : {}),
-        ...(item.newOid !== undefined ? { newOid: item.newOid } : {}),
-        ...(item.oldMode !== undefined ? { oldMode: item.oldMode } : {}),
-        ...(item.newMode !== undefined ? { newMode: item.newMode } : {}),
-        ...(item.modeChanged !== undefined ? { modeChanged: item.modeChanged } : {}),
-      };
-    });
+    const computedDiffs = options?.computeBatch
+      ? await options.computeBatch(batchItems, {
+          ...(options.contextLines !== undefined ? { contextLines: options.contextLines } : {}),
+        })
+      : batchItems.map((item) => {
+          const fd = computeFileDiff(
+            item.oldPath,
+            item.newPath,
+            item.oldContent,
+            item.newContent,
+            item.contextLines ?? options?.contextLines ?? 3,
+            item.isBinary ?? false
+          );
+          return {
+            ...fd,
+            ...(item.status !== undefined ? { status: item.status } : {}),
+            ...(item.oldOid !== undefined ? { oldOid: item.oldOid } : {}),
+            ...(item.newOid !== undefined ? { newOid: item.newOid } : {}),
+            ...(item.oldMode !== undefined ? { oldMode: item.oldMode } : {}),
+            ...(item.newMode !== undefined ? { newMode: item.newMode } : {}),
+            ...(item.modeChanged !== undefined ? { modeChanged: item.modeChanged } : {}),
+          };
+        });
     fileDiffs.push(...computedDiffs);
   }
 

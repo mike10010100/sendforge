@@ -6,7 +6,9 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY client/ ./client/
-COPY tsconfig.json vite.config.ts index.html ./
+COPY public/ ./public/
+COPY functions/ ./functions/
+COPY tsconfig.json vite.config.ts ./
 RUN npm run build
 
 # Stage 2: Build the Rust CLI & Static Server

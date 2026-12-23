@@ -21,8 +21,9 @@ const PRECACHE_SHELL = [
 ];
 
 // Regex Matchers
-const GIT_OBJECT_REGEX = /\/objects\/([0-9a-f]{2}\/[0-9a-f]{38}|pack\/pack-[0-9a-f]{40}\.(pack|idx)|info\/packs)$/i;
-const META_REGEX = /\/(meta\.json|info\/refs|pulls\.json|issues\.json|repos\.json|meta\/(issues|pulls)\/[^/]+\.json)$/i;
+// Immutable Git content-addressed objects and pack indices (packfile Range requests are passed through uncached)
+const GIT_OBJECT_REGEX = /\/objects\/([0-9a-f]{2}\/[0-9a-f]{38}|pack\/pack-[0-9a-f]{40}\.(pack|idx))$/i;
+const META_REGEX = /\/(meta\.json|info\/refs|objects\/info\/packs|pulls\.json|issues\.json|repos\.json|meta\/(issues|pulls)\/[^/]+\.json)$/i;
 const STATIC_ASSET_REGEX = /\.(js|css|png|jpg|jpeg|svg|webp|woff|woff2|ttf|ico)$/i;
 
 self.addEventListener('install', (event) => {
@@ -55,8 +56,12 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // 1. Non-GET or Write Endpoints: Network-Only
-  if (request.method !== 'GET' || url.pathname.startsWith('/api/submit/')) {
+  // 1. Non-GET, HTTP Range Requests (206 Partial Content), or Write Endpoints: Network-Only
+  if (
+    request.method !== 'GET' ||
+    request.headers.has('range') ||
+    url.pathname.startsWith('/api/submit/')
+  ) {
     return;
   }
 
@@ -65,7 +70,7 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((networkRes) => {
-          if (networkRes.ok) {
+          if (networkRes.status === 200) {
             const clone = networkRes.clone();
             caches.open(STATIC_CACHE).then((cache) => cache.put(request, clone));
           }
@@ -84,7 +89,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. Immutable Git Objects: Cache-First
+  // 3. Immutable Git Objects: Cache-First (only cache full HTTP 200 responses, never 206)
   if (GIT_OBJECT_REGEX.test(url.pathname)) {
     event.respondWith(
       caches.open(GIT_CACHE).then(async (cache) => {
@@ -93,7 +98,7 @@ self.addEventListener('fetch', (event) => {
           return cached;
         }
         const networkRes = await fetch(request);
-        if (networkRes.ok) {
+        if (networkRes.status === 200) {
           cache.put(request, networkRes.clone());
         }
         return networkRes;
@@ -109,7 +114,7 @@ self.addEventListener('fetch', (event) => {
         const cached = await cache.match(request);
         const fetchPromise = fetch(request)
           .then((networkRes) => {
-            if (networkRes.ok) {
+            if (networkRes.status === 200) {
               cache.put(request, networkRes.clone());
             }
             return networkRes;
@@ -131,7 +136,7 @@ self.addEventListener('fetch', (event) => {
           return cached;
         }
         const networkRes = await fetch(request);
-        if (networkRes.ok) {
+        if (networkRes.status === 200) {
           cache.put(request, networkRes.clone());
         }
         return networkRes;

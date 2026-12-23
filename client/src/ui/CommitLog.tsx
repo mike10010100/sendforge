@@ -97,7 +97,14 @@ export const CommitLog: FunctionalComponent<CommitLogProps> = ({
                   <span title={formatIsoDate(commit.author.timestamp)}>
                     committed {formatRelativeTime(commit.author.timestamp)}
                   </span>
-                  {commit.gpgSig && <span className="gpg-badge">✓ Verified</span>}
+                  {commit.gpgSig && (
+                    <span
+                      className="gpg-badge gpg-badge-unverified"
+                      title="This commit contains a cryptographic signature header, which is not verified client-side"
+                    >
+                      🔏 Signed (unverified)
+                    </span>
+                  )}
                 </div>
               </div>
 

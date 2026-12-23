@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Result, SendforgeError};
 use crate::hook::run_hook_update;
+use crate::prerender::{
+    discover_frontend_assets, inject_frontend_assets, AssetInjection, FrontendAssets,
+};
 use crate::repo::refs::atomic_write_file;
 
 pub mod multi;
@@ -25,8 +28,13 @@ pub struct ExportOptions {
     pub no_objects: bool,
 }
 
-/// Recursively copies a directory tree to a destination directory.
-pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+/// Recursively copies a directory tree to a destination directory, optionally skipping
+/// a root-level `index.html` so Vite's bare SPA shell never overwrites pre-rendered zero-JS HTML.
+pub(crate) fn copy_dir_except_index(src: &Path, dst: &Path) -> Result<()> {
+    copy_dir_filtered(src, dst, true)
+}
+
+fn copy_dir_filtered(src: &Path, dst: &Path, skip_root_index: bool) -> Result<()> {
     if !src.is_dir() {
         return Ok(());
     }
@@ -37,10 +45,16 @@ pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
         let entry = entry_res?;
         let file_type = entry.file_type()?;
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let file_name = entry.file_name();
+
+        if skip_root_index && file_type.is_file() && file_name == "index.html" {
+            continue;
+        }
+
+        let dst_path = dst.join(&file_name);
 
         if file_type.is_dir() {
-            copy_dir_all(&src_path, &dst_path)?;
+            copy_dir_filtered(&src_path, &dst_path, false)?;
         } else if file_type.is_file() {
             let _ = fs::remove_file(&dst_path);
             fs::copy(&src_path, &dst_path)?;
@@ -48,6 +62,11 @@ pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Recursively copies a directory tree to a destination directory.
+pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    copy_dir_filtered(src, dst, false)
 }
 
 struct PackRestoreGuard<'a> {
@@ -132,6 +151,86 @@ fn unpack_packfiles_if_present(repo_path: &Path) {
     }
 }
 
+fn prepend_parent_dir(path: &str) -> String {
+    if path.starts_with('/') || path.contains("://") {
+        path.to_string()
+    } else {
+        format!("../{path}")
+    }
+}
+
+fn rewrite_html_file(path: &Path, cfg: &AssetInjection<'_>) -> Result<()> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let html = fs::read_to_string(path)?;
+    let updated = inject_frontend_assets(&html, cfg);
+    if updated != html {
+        atomic_write_file(path, updated.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn apply_assets_to_exported_html(
+    output_dir: &Path,
+    assets: &FrontendAssets,
+    root_asset_prefix: &str,
+    hub_url: Option<&str>,
+) -> Result<()> {
+    let root_pages: [(&str, Option<&str>); 4] = [
+        ("index.html", None),
+        ("log.html", Some("#/commits")),
+        ("pulls.html", Some("#/pulls")),
+        ("issues.html", Some("#/issues")),
+    ];
+
+    for (filename, initial_route) in root_pages {
+        rewrite_html_file(
+            &output_dir.join(filename),
+            &AssetInjection {
+                assets,
+                asset_prefix: root_asset_prefix,
+                base_url_meta: None,
+                initial_route,
+                hub_url,
+            },
+        )?;
+    }
+
+    let nested_prefix = prepend_parent_dir(root_asset_prefix);
+    let nested_hub = hub_url.map(prepend_parent_dir);
+
+    for (subdir, route_prefix) in [("pulls", "#/pulls"), ("issues", "#/issues")] {
+        let dir_path = output_dir.join(subdir);
+        if !dir_path.is_dir() {
+            continue;
+        }
+        for entry_res in fs::read_dir(&dir_path)? {
+            let entry = entry_res?;
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("html") {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let route = format!("{route_prefix}/{stem}");
+                rewrite_html_file(
+                    &path,
+                    &AssetInjection {
+                        assets,
+                        asset_prefix: &nested_prefix,
+                        base_url_meta: Some(".."),
+                        initial_route: Some(&route),
+                        hub_url: nested_hub.as_deref(),
+                    },
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Exports a self-contained static site directory ready for S3, Cloudflare Pages, Caddy, or Nginx.
 ///
 /// # Errors
@@ -140,6 +239,16 @@ pub fn export_static_site(
     repo_path: &Path,
     output_dir: &Path,
     options: &ExportOptions,
+) -> Result<()> {
+    export_static_site_internal(repo_path, output_dir, options, None, None)
+}
+
+pub(crate) fn export_static_site_internal(
+    repo_path: &Path,
+    output_dir: &Path,
+    options: &ExportOptions,
+    shared_assets: Option<(&FrontendAssets, &str)>,
+    hub_url: Option<&str>,
 ) -> Result<()> {
     // 0. Automatically unpack any packfiles into loose objects BEFORE running hook & generating metadata
     if !options.no_objects {
@@ -190,16 +299,23 @@ pub fn export_static_site(
         }
     }
 
-    // 5. Merge compiled frontend SPA distribution if specified
-    if let Some(ref dist_path) = options.frontend_dist {
+    // 5. Merge compiled frontend SPA distribution (preserving pre-rendered zero-JS index.html)
+    // and inject real hashed CSS/JS/manifest tags into all pre-rendered HTML pages.
+    if let Some((assets, asset_prefix)) = shared_assets {
+        apply_assets_to_exported_html(output_dir, assets, asset_prefix, hub_url)?;
+    } else if let Some(ref dist_path) = options.frontend_dist {
         if dist_path.is_dir() {
-            copy_dir_all(dist_path, output_dir)?;
+            let assets = discover_frontend_assets(dist_path);
+            copy_dir_except_index(dist_path, output_dir)?;
+            apply_assets_to_exported_html(output_dir, &assets, "", hub_url)?;
         } else {
             return Err(SendforgeError::InvalidArgument(format!(
                 "Frontend dist directory does not exist: {}",
                 dist_path.display()
             )));
         }
+    } else {
+        apply_assets_to_exported_html(output_dir, &FrontendAssets::default(), "", hub_url)?;
     }
 
     // 6. Generate Cloudflare Pages / Netlify _headers file

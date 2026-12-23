@@ -261,15 +261,19 @@ export async function getCommitHistoryRange(
     return [];
   }
 
-  // 1. Collect all commits reachable from mergeBaseSha into excludedSet
+  // 1. Collect commits reachable from mergeBaseSha into excludedSet (bounded to prevent
+  //    walking the entire repository root history on large repos).
+  const maxExcludedToInspect = Math.max(limit * 10, 500);
   const excludedSet = new Set<GitOid>();
   if (cleanMergeBase !== null) {
     const queue: GitOid[] = [cleanMergeBase];
     excludedSet.add(cleanMergeBase);
+    let excludedInspected = 0;
 
-    while (queue.length > 0) {
+    while (queue.length > 0 && excludedInspected < maxExcludedToInspect) {
       const currentOid = queue.shift();
       if (!currentOid) continue;
+      excludedInspected++;
 
       try {
         const commit = await client.getCommit(currentOid);
