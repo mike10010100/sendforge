@@ -24,6 +24,11 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Rustfmt Check
         run: cargo fmt --all --check
 
@@ -31,7 +36,10 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Cargo Unit & Integration Tests
-        run: cargo test --all-targets --all-features
+        run: cargo nextest run --all-targets --all-features
+
+      - name: Cargo Documentation Tests
+        run: cargo test --doc --all-features
 
   ts-check:
     name: TypeScript & Frontend Test Gates
