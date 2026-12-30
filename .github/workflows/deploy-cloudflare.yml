@@ -21,6 +21,11 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -30,7 +35,8 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --all-targets --all-features -- -D warnings
-          cargo test --all-targets --all-features
+          cargo nextest run --all-targets --all-features
+          cargo test --doc --all-features
 
       - name: Frontend Quality Gates & Build
         run: |
